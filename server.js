@@ -19,16 +19,23 @@ app.use("/proxy", (req, res, next) => {
 app.get("/proxy*", async (req, res) => {
   try {
     let targetUrl;
-    const subPath = req.originalUrl.replace(/^\/proxy/, "");
+    const rawSubPath = req.originalUrl.replace(/^\/proxy/, "");
+    let decodedSubPath = rawSubPath;
+    try {
+      decodedSubPath = decodeURIComponent(rawSubPath);
+    } catch {
+      // mantener rawSubPath si no es URI-encoded válido
+    }
 
     if (req.query.url) {
       targetUrl = String(req.query.url);
-    } else if (subPath.startsWith("/https://")) {
-      targetUrl = subPath.slice(1);
-    } else if (subPath.startsWith("/v4/")) {
-      targetUrl = `https://api.football-data.org${subPath}`;
+    } else if (/^\/?https?:\/\//i.test(decodedSubPath)) {
+      targetUrl = decodedSubPath.replace(/^\//, "");
+    } else if (rawSubPath.startsWith("/v4/")) {
+      targetUrl = `https://api.football-data.org${rawSubPath}`;
     } else {
-      targetUrl = `https://api.football-data.org/v4${subPath}`;
+      const normalized = rawSubPath.startsWith("/") ? rawSubPath : `/${rawSubPath}`;
+      targetUrl = `https://api.football-data.org/v4${normalized}`;
     }
 
     const headers = { Accept: "application/json" };

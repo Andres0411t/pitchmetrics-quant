@@ -1137,8 +1137,16 @@ export default function App() {
       }
 
       const rawUrl = `${FOOTBALL_DATA_BASE}${path}`;
-      const proxy = (cfg.corsProxyUrl || '').trim();
-      const targetUrl = proxy ? `${proxy}${encodeURIComponent(rawUrl)}` : rawUrl;
+      const rawProxy = (cfg.corsProxyUrl || '').trim();
+      const effectiveProxy =
+        rawProxy || (typeof window !== 'undefined' && window.location?.origin ? `${window.location.origin}/proxy?url=` : '');
+      const buildProxyUrl = (p, target) => {
+        if (!p) return target;
+        if (/[=?]$/.test(p)) return `${p}${encodeURIComponent(target)}`;
+        const clean = p.replace(/\/+$/, '');
+        return `${clean}?url=${encodeURIComponent(target)}`;
+      };
+      const targetUrl = buildProxyUrl(effectiveProxy, rawUrl);
 
       let res;
       try {
@@ -1148,8 +1156,8 @@ export default function App() {
         });
       } catch {
         throw new Error(
-          proxy
-            ? 'Error de red al conectar con tu Proxy CORS. Verifica la URL del proxy.'
+          effectiveProxy
+            ? 'Error de red al conectar con el Proxy CORS. Verifica la URL del proxy.'
             : 'Bloqueo CORS del navegador en football-data.org. Configura una URL de Proxy CORS en Ajustes API.'
         );
       }
@@ -2293,25 +2301,31 @@ export default function App() {
   // RENDERIZADO PRINCIPAL
   // ==========================================================================
   return (
-    <div className="min-h-screen bg-[#09090B] text-zinc-100 font-sans antialiased selection:bg-emerald-500/30">
-      {/* HEADER */}
-      <header className="sticky top-0 z-30 bg-[#09090B]/95 backdrop-blur border-b border-[#27272A]">
+    <div className="apple-theme min-h-screen antialiased">
+      {/* HEADER — Capa funcional (Liquid Glass) */}
+      <header className="sticky top-0 z-30 apple-glass">
         <div className="max-w-[1640px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-7 h-7 rounded-md bg-zinc-100 text-zinc-950 flex items-center justify-center">
+            <div
+              className="w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0"
+              style={{ backgroundColor: 'var(--accent-fill)', color: '#ffffff' }}
+            >
               <Activity className="w-4 h-4" />
             </div>
-            <div>
-              <span className="text-sm font-semibold tracking-tight text-white">
+            <div className="leading-tight">
+              <span className="text-[15px] font-semibold tracking-tight" style={{ color: 'var(--label)' }}>
                 PitchMetrics Quant AI
               </span>
-              <span className="hidden xl:inline-block ml-2.5 pl-2.5 border-l border-[#27272A] text-[11px] font-mono text-zinc-500">
-                DUAL API 2026 • DIXON-COLES • BINOMIAL NEG.
+              <span
+                className="hidden xl:inline-block ml-2.5 pl-2.5 text-[11px] font-medium"
+                style={{ borderLeft: '0.5px solid var(--separator)', color: 'var(--label-2)' }}
+              >
+                Dixon-Coles · Binomial Negativa · Calibración ML
               </span>
             </div>
           </div>
 
-          <nav className="flex items-center gap-1 bg-[#111113] p-1 rounded-lg border border-[#27272A]">
+          <nav aria-label="Navegación principal" className="hidden md:inline-flex apple-segmented">
             {[
               { id: 'engine', label: 'Analizador', icon: Sliders },
               { id: 'ml', label: 'ML & Backtesting', icon: Brain },
@@ -2322,13 +2336,12 @@ export default function App() {
               return (
                 <button
                   key={t.id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => setMainTab(t.id)}
-                  className={`px-3 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors ${
-                    active ? 'bg-[#27272A] text-white' : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">{t.label}</span>
+                  <span>{t.label}</span>
                 </button>
               );
             })}
@@ -2336,47 +2349,78 @@ export default function App() {
 
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={() => setUseHybridML((v) => !v)}
-              className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
-                useHybridML
-                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                  : 'bg-[#111113] text-zinc-400 border-[#27272A]'
-              }`}
+              className="hidden md:inline-flex apple-btn"
+              style={{
+                backgroundColor: useHybridML ? 'var(--green-tint)' : 'var(--fill-2)',
+                color: useHybridML ? 'var(--green-text)' : 'var(--label-2)'
+              }}
               title="Alternar entre Motor Híbrido (Estadístico + ML) y Estadístico Puro"
             >
               <Cpu className="w-3.5 h-3.5" />
-              <span>{useHybridML ? 'Híbrido (Est. + ML)' : 'Estadístico Puro'}</span>
+              <span>{useHybridML ? 'Híbrido ML' : 'Estadístico'}</span>
             </button>
 
             <div
-              className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${
-                isLiveMode
-                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                  : 'bg-[#111113] text-zinc-400 border-[#27272A]'
-              }`}
+              className="hidden lg:inline-flex items-center gap-1.5 px-3 min-h-[36px] rounded-[12px] text-xs font-semibold"
+              style={{
+                backgroundColor: isLiveMode ? 'var(--green-tint)' : 'var(--fill-2)',
+                color: isLiveMode ? 'var(--green-text)' : 'var(--label-2)'
+              }}
             >
               {isLiveMode ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
               <span>{isDualLive ? 'Dual Live' : isApiFootballLive ? 'API-Football' : 'Demo'}</span>
             </div>
 
             <button
+              type="button"
+              aria-label="Configurar APIs"
               onClick={() => {
                 setDraftConfig({ ...apiConfig });
                 setApiTestMessage(null);
                 setCacheMessage('');
                 setShowSettingsModal(true);
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-zinc-100 text-zinc-950 hover:bg-white transition-colors"
+              className="apple-btn apple-btn-prominent"
             >
               <Settings className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">APIs</span>
+              <span className="hidden sm:inline">Ajustes API</span>
             </button>
           </div>
         </div>
       </header>
 
+      {/* TAB BAR FLOTANTE MÓVIL — Liquid Glass (< 900px) */}
+      <nav aria-label="Navegación móvil" className="apple-tabbar">
+        {[
+          { id: 'engine', label: 'Analizador', icon: Sliders },
+          { id: 'ml', label: 'ML', icon: Brain },
+          { id: 'tracker', label: `Bitácora (${bets.length})`, icon: BookOpen }
+        ].map((t) => {
+          const Icon = t.icon;
+          const active = mainTab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              className="apple-tabbar-item"
+              aria-current={active ? 'page' : undefined}
+              onClick={() => setMainTab(t.id)}
+            >
+              <Icon className="w-4 h-4" />
+              <span>{t.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
       {savedToast && (
-        <div className="fixed bottom-5 right-5 z-50 bg-emerald-500 text-zinc-950 px-4 py-2.5 rounded-lg text-xs font-semibold shadow-lg flex items-center gap-2">
+        <div
+          role="status"
+          className="fixed bottom-24 md:bottom-6 right-5 z-50 px-4 py-2.5 rounded-[14px] text-xs font-semibold shadow-lg flex items-center gap-2"
+          style={{ backgroundColor: 'var(--green-text)', color: '#ffffff' }}
+        >
           <CheckCircle2 className="w-4 h-4" />
           {savedToast}
         </div>
@@ -4053,99 +4097,118 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL: CONFIGURACIÓN DUAL FREE API (2026) + LEGADO */}
+      {/* MODAL: CONFIGURACIÓN DUAL FREE API (2026) + LEGADO — Apple Sheet */}
       {showSettingsModal && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-[#111113] rounded-xl border border-[#27272A] max-w-xl w-full p-5 space-y-4 my-8">
-            <div className="flex items-center justify-between border-b border-[#27272A] pb-3">
-              <div className="flex items-center gap-2">
-                <Key className="w-4 h-4 text-zinc-300" />
-                <h3 className="text-sm font-semibold text-white">Configuración de APIs y Caché</h3>
+        <div
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settings-sheet-title"
+        >
+          <div className="apple-sheet max-w-xl w-full p-5 sm:p-6 space-y-4 my-8">
+            <div className="apple-sheet-grabber" aria-hidden="true" />
+            <div
+              className="flex items-center justify-between pb-3"
+              style={{ borderBottom: '0.5px solid var(--separator)' }}
+            >
+              <div className="flex items-center gap-2.5">
+                <div
+                  className="w-7 h-7 rounded-[9px] flex items-center justify-center"
+                  style={{ backgroundColor: 'var(--accent-tint)', color: 'var(--accent-text)' }}
+                >
+                  <Key className="w-4 h-4" />
+                </div>
+                <h3 id="settings-sheet-title" className="text-[16px] font-semibold tracking-tight">
+                  Configuración de APIs y Caché
+                </h3>
               </div>
-              <button onClick={() => setShowSettingsModal(false)} className="text-zinc-500 hover:text-white">
+              <button
+                type="button"
+                aria-label="Cerrar ajustes"
+                onClick={() => setShowSettingsModal(false)}
+                className="w-8 h-8 rounded-full flex items-center justify-center transition-colors"
+                style={{ backgroundColor: 'var(--fill-2)', color: 'var(--label-2)' }}
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Selector de Modo */}
-            <div className="grid grid-cols-2 gap-2 bg-[#18181B] p-1 rounded-lg border border-[#27272A]">
+            {/* Selector de Modo — Apple Segmented Control */}
+            <div className="apple-segmented w-full grid grid-cols-2">
               <button
                 type="button"
+                aria-pressed={draftConfig.apiMode === 'dual'}
                 onClick={() => setDraftConfig((p) => ({ ...p, apiMode: 'dual' }))}
-                className={`py-2 px-3 rounded-md text-xs font-medium transition-colors ${
-                  draftConfig.apiMode === 'dual'
-                    ? 'bg-zinc-100 text-zinc-950 font-semibold'
-                    : 'text-zinc-400 hover:text-zinc-200'
-                }`}
+                className="w-full"
               >
-                Modo Dual Gratis (Recomendado 2026)
+                Modo Dual Gratis (2026)
               </button>
               <button
                 type="button"
+                aria-pressed={draftConfig.apiMode === 'apifootball'}
                 onClick={() => setDraftConfig((p) => ({ ...p, apiMode: 'apifootball' }))}
-                className={`py-2 px-3 rounded-md text-xs font-medium transition-colors ${
-                  draftConfig.apiMode === 'apifootball'
-                    ? 'bg-zinc-100 text-zinc-950 font-semibold'
-                    : 'text-zinc-400 hover:text-zinc-200'
-                }`}
+                className="w-full"
               >
-                Modo API-Football (v3)
+                API-Football (v3)
               </button>
             </div>
 
             {draftConfig.apiMode === 'dual' ? (
               <div className="space-y-4">
                 {/* Bloque 1: football-data.org */}
-                <div className="p-3.5 rounded-lg bg-[#18181B] border border-[#27272A] space-y-2.5">
+                <div className="p-4 rounded-xl bg-[#18181B] border border-[#27272A] space-y-3">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-white flex items-center gap-1.5">
-                      <Globe className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="text-[13px] font-semibold flex items-center gap-1.5">
+                      <Globe className="w-4 h-4 text-emerald-400" />
                       1. Estadísticas: football-data.org (v4)
                     </span>
-                    <span className="text-[10px] font-mono text-zinc-400">10 req/min gratis</span>
+                    <span className="text-[11px] font-mono text-zinc-400">10 req/min gratis</span>
                   </div>
                   <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">API Token (X-Auth-Token)</label>
+                    <label className="block text-xs font-medium text-zinc-400 mb-1.5">API Token (X-Auth-Token)</label>
                     <input
                       type="password"
                       placeholder="Token de football-data.org"
                       value={draftConfig.footballDataToken}
                       onChange={(e) => setDraftConfig((p) => ({ ...p, footballDataToken: e.target.value }))}
-                      className="w-full px-3 py-1.5 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white focus:border-emerald-500 focus:outline-none"
+                      className="apple-field font-mono"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] text-zinc-400 mb-1">URL de Proxy CORS (Opcional / Recomendado en navegador)</label>
+                    <label className="block text-xs font-medium text-zinc-400 mb-1.5">
+                      URL de Proxy CORS (Opcional — automático en este servidor)
+                    </label>
                     <input
                       type="text"
-                      placeholder="https://mi-proxy.workers.dev/?url="
+                      placeholder="Déjalo vacío para usar el proxy integrado (/proxy?url=)"
                       value={draftConfig.corsProxyUrl}
                       onChange={(e) => setDraftConfig((p) => ({ ...p, corsProxyUrl: e.target.value }))}
-                      className="w-full px-3 py-1.5 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white focus:border-emerald-500 focus:outline-none"
+                      className="apple-field font-mono"
                     />
-                    <p className="text-[10px] text-zinc-500 mt-1">
-                      football-data.org suele bloquear peticiones directas desde navegadores por CORS.
+                    <p className="text-[11px] text-zinc-400 mt-1.5 leading-relaxed">
+                      Si dejas este campo vacío o pones la URL de tu servidor (ej. <span className="font-mono">/proxy</span>), se usará automáticamente el proxy integrado sin bloqueos CORS ni errores 404.
                     </p>
                   </div>
 
                   <button
                     type="button"
                     onClick={() => setShowProxySnippet((v) => !v)}
-                    className="text-[11px] text-emerald-400 hover:text-emerald-300 font-medium inline-flex items-center gap-1"
+                    className="text-xs font-medium inline-flex items-center gap-1"
+                    style={{ color: 'var(--accent-text)' }}
                   >
-                    {showProxySnippet ? 'Ocultar código de Cloudflare Worker (15 líneas)' : 'Ver código gratis de Proxy CORS (Cloudflare Worker)'}
+                    {showProxySnippet ? 'Ocultar código de Cloudflare Worker (15 líneas)' : 'Ver código opcional de Proxy externo (Cloudflare Worker)'}
                   </button>
 
                   {showProxySnippet && (
-                    <div className="relative bg-[#09090B] border border-[#27272A] rounded p-2.5">
+                    <div className="relative bg-[#09090B] border border-[#27272A] rounded-lg p-3">
                       <button
                         type="button"
                         onClick={handleCopyProxy}
-                        className="absolute top-2 right-2 px-2 py-1 rounded bg-[#18181B] border border-[#27272A] text-[10px] text-zinc-300 hover:text-white inline-flex items-center gap-1"
+                        className="absolute top-2 right-2 apple-btn apple-btn-secondary !min-h-[28px] !px-2.5 !text-[11px]"
                       >
                         <Copy className="w-3 h-3" /> {copiedProxy ? 'Copiado' : 'Copiar'}
                       </button>
-                      <pre className="text-[10px] font-mono text-zinc-300 overflow-x-auto pr-16">
+                      <pre className="text-[11px] font-mono text-zinc-300 overflow-x-auto pr-16">
                         {CLOUDFLARE_PROXY_SNIPPET}
                       </pre>
                     </div>
@@ -4153,23 +4216,20 @@ export default function App() {
                 </div>
 
                 {/* Bloque 2: The Odds API / PropLine */}
-                <div className="p-3.5 rounded-lg bg-[#18181B] border border-[#27272A] space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-white">2. Cuotas Reales (Pre-Partido)</span>
-                    <div className="inline-flex bg-[#09090B] p-0.5 rounded border border-[#27272A]">
+                <div className="p-4 rounded-xl bg-[#18181B] border border-[#27272A] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold">2. Cuotas Reales (Pre-Partido)</span>
+                    <div className="apple-segmented">
                       {[
-                        { id: 'theodds', label: 'The Odds API (v4)' },
-                        { id: 'propline', label: 'PropLine (v4)' }
+                        { id: 'theodds', label: 'The Odds API' },
+                        { id: 'propline', label: 'PropLine' }
                       ].map((op) => (
                         <button
                           key={op.id}
                           type="button"
+                          aria-pressed={draftConfig.oddsProvider === op.id}
                           onClick={() => setDraftConfig((p) => ({ ...p, oddsProvider: op.id }))}
-                          className={`px-2 py-0.5 rounded text-[10px] font-medium ${
-                            draftConfig.oddsProvider === op.id
-                              ? 'bg-zinc-200 text-zinc-950'
-                              : 'text-zinc-400 hover:text-zinc-200'
-                          }`}
+                          className="!min-h-[28px] !text-[11px] !px-2.5"
                         >
                           {op.label}
                         </button>
@@ -4179,33 +4239,33 @@ export default function App() {
 
                   {draftConfig.oddsProvider === 'propline' && (
                     <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">Base URL PropLine</label>
+                      <label className="block text-xs font-medium text-zinc-400 mb-1.5">Base URL PropLine</label>
                       <input
                         type="text"
                         value={draftConfig.proplineBaseUrl}
                         onChange={(e) => setDraftConfig((p) => ({ ...p, proplineBaseUrl: e.target.value }))}
-                        className="w-full px-3 py-1.5 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white"
+                        className="apple-field font-mono"
                       />
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <div className="sm:col-span-2">
-                      <label className="block text-[11px] text-zinc-400 mb-1">API Key de Cuotas</label>
+                      <label className="block text-xs font-medium text-zinc-400 mb-1.5">API Key de Cuotas</label>
                       <input
                         type="password"
                         placeholder="Clave de The Odds API o PropLine"
                         value={draftConfig.oddsApiKey}
                         onChange={(e) => setDraftConfig((p) => ({ ...p, oddsApiKey: e.target.value }))}
-                        className="w-full px-3 py-1.5 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white focus:border-emerald-500 focus:outline-none"
+                        className="apple-field font-mono"
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] text-zinc-400 mb-1">Casa Preferida</label>
+                      <label className="block text-xs font-medium text-zinc-400 mb-1.5">Casa Preferida</label>
                       <select
                         value={draftConfig.preferredBookmaker}
                         onChange={(e) => setDraftConfig((p) => ({ ...p, preferredBookmaker: e.target.value }))}
-                        className="w-full px-2 py-1.5 text-xs bg-[#09090B] border border-[#27272A] rounded text-white"
+                        className="apple-field"
                       >
                         <option value="pinnacle">Pinnacle</option>
                         <option value="bet365">Bet365</option>
@@ -4217,39 +4277,43 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <div className="p-3.5 rounded-lg bg-[#18181B] border border-[#27272A] space-y-2.5">
-                <div className="p-2.5 rounded bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300">
+              <div className="p-4 rounded-xl bg-[#18181B] border border-[#27272A] space-y-3">
+                <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300">
                   Nota: El plan gratuito de API-Football (v3) solo incluye estadísticas de temporadas 2022–2024. Para partidos de 2026 usa el Modo Dual Gratis.
                 </div>
                 <div>
-                  <label className="block text-xs text-zinc-400 mb-1">API Key (x-apisports-key)</label>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1.5">API Key (x-apisports-key)</label>
                   <input
                     type="password"
                     placeholder="Pega tu clave de dashboard.api-football.com"
                     value={draftConfig.apiFootballKey}
                     onChange={(e) => setDraftConfig((p) => ({ ...p, apiFootballKey: e.target.value }))}
-                    className="w-full px-3 py-2 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white focus:border-emerald-500 focus:outline-none"
+                    className="apple-field font-mono"
                   />
                 </div>
               </div>
             )}
 
-            <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#18181B] border border-[#27272A] cursor-pointer">
-              <span className="text-xs text-zinc-300">Caché inteligente en navegador (30 minutos)</span>
-              <input
-                type="checkbox"
-                checked={cacheEnabled}
-                onChange={(e) => {
-                  setCacheEnabled(e.target.checked);
-                  localStorage.setItem(STORAGE_KEY_CACHE_ENABLED, String(e.target.checked));
+            <div className="flex items-center justify-between p-3.5 rounded-xl bg-[#18181B] border border-[#27272A]">
+              <span className="text-[13px] font-medium">Caché inteligente en navegador (30 min)</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={cacheEnabled}
+                aria-label="Activar caché inteligente en navegador"
+                onClick={() => {
+                  const next = !cacheEnabled;
+                  setCacheEnabled(next);
+                  localStorage.setItem(STORAGE_KEY_CACHE_ENABLED, String(next));
                 }}
-                className="accent-emerald-500"
+                className="apple-switch"
               />
-            </label>
+            </div>
 
             {apiTestMessage && (
               <div
-                className={`p-2.5 rounded text-xs border ${
+                role="status"
+                className={`p-3 rounded-xl text-xs font-medium border ${
                   apiTestMessage.type === 'success'
                     ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
                     : apiTestMessage.type === 'error'
@@ -4262,11 +4326,14 @@ export default function App() {
             )}
             {cacheMessage && <div className="text-xs text-zinc-400">{cacheMessage}</div>}
 
-            <div className="flex items-center justify-between pt-3 border-t border-[#27272A]">
+            <div
+              className="flex items-center justify-between pt-3.5"
+              style={{ borderTop: '0.5px solid var(--separator)' }}
+            >
               <button
                 type="button"
                 onClick={() => setCacheMessage(`Caché limpiado (${clearAllCache()} registros).`)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs text-zinc-300 border border-[#27272A] rounded hover:bg-[#18181B]"
+                className="apple-btn apple-btn-secondary"
               >
                 <Database className="w-3.5 h-3.5" /> Limpiar caché
               </button>
@@ -4274,7 +4341,7 @@ export default function App() {
                 type="button"
                 onClick={handleSaveAndTestConfig}
                 disabled={apiTestLoading}
-                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold bg-zinc-100 text-zinc-950 rounded hover:bg-white disabled:opacity-50"
+                className="apple-btn apple-btn-prominent"
               >
                 {apiTestLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                 Probar y Guardar
