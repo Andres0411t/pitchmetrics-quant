@@ -2324,28 +2324,28 @@ export default function App() {
     <div className="apple-theme min-h-screen antialiased">
       {/* HEADER — Capa funcional (Liquid Glass) */}
       <header className="sticky top-0 z-30 apple-glass">
-        <div className="max-w-[1640px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+        <div className="max-w-[1640px] mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1 md:flex-initial">
             <div
               className="w-8 h-8 rounded-[10px] flex items-center justify-center shrink-0"
               style={{ backgroundColor: 'var(--accent-fill)', color: '#ffffff' }}
             >
               <Activity className="w-4 h-4" />
             </div>
-            <div className="leading-tight">
-              <span className="text-[15px] font-semibold tracking-tight" style={{ color: 'var(--label)' }}>
+            <div className="leading-tight min-w-0 truncate">
+              <span className="text-[14px] sm:text-[15px] font-semibold tracking-tight block truncate" style={{ color: 'var(--label)' }}>
                 PitchMetrics Quant AI
               </span>
               <span
-                className="hidden xl:inline-block ml-2.5 pl-2.5 text-[11px] font-medium"
-                style={{ borderLeft: '0.5px solid var(--separator)', color: 'var(--label-2)' }}
+                className="hidden xl:inline-block text-[11px] font-medium"
+                style={{ color: 'var(--label-2)' }}
               >
                 Dixon-Coles · Binomial Negativa · Calibración ML
               </span>
             </div>
           </div>
 
-          <nav aria-label="Navegación principal" className="hidden md:inline-flex apple-segmented">
+          <nav aria-label="Navegación principal" className="apple-desktop-nav apple-segmented shrink-0">
             {[
               { id: 'engine', label: 'Analizador', icon: Sliders },
               { id: 'ml', label: 'ML & Backtesting', icon: Brain },
@@ -2367,7 +2367,7 @@ export default function App() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setUseHybridML((v) => !v)}
@@ -2402,10 +2402,10 @@ export default function App() {
                 setCacheMessage('');
                 setShowSettingsModal(true);
               }}
-              className="apple-btn apple-btn-prominent"
+              className="apple-btn apple-btn-prominent !px-3 sm:!px-4"
             >
               <Settings className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Ajustes API</span>
+              <span>APIs</span>
             </button>
           </div>
         </div>
@@ -2452,7 +2452,7 @@ export default function App() {
       {mainTab === 'engine' && (
         <div className="max-w-[1640px] mx-auto px-4 sm:px-6 py-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* SIDEBAR IZQUIERDO */}
-          <aside className="lg:col-span-3 bg-[#111113] rounded-xl border border-[#27272A] overflow-hidden lg:sticky lg:top-20">
+          <aside className="min-w-0 w-full lg:col-span-3 bg-[#111113] rounded-xl border border-[#27272A] overflow-hidden lg:sticky lg:top-20">
             <div className="p-3 border-b border-[#27272A] space-y-2.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -2584,7 +2584,7 @@ export default function App() {
           </aside>
 
           {/* WORKSPACE ANALÍTICO */}
-          <main className="lg:col-span-9 space-y-5">
+          <main className="min-w-0 w-full lg:col-span-9 space-y-5">
             {/* CABECERA DEL ENCUENTRO + PROCEDENCIA + BANKROLL */}
             <div className="bg-[#111113] rounded-xl border border-[#27272A] p-4 space-y-3">
               <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">

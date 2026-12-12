@@ -131,6 +131,8 @@
 html {
   -webkit-text-size-adjust: 100%;
   font-size: 100%;
+  overflow-x: clip;
+  max-width: 100%;
 }
 
 body {
@@ -138,9 +140,16 @@ body {
   font-family: var(--font);
   color: var(--label);
   background: var(--bg-grouped);
+  overflow-x: clip;
+  max-width: 100%;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+#root {
+  overflow-x: clip;
+  max-width: 100%;
 }
 
 .font-mono {
@@ -156,6 +165,8 @@ body {
 
 /* ---------- Capa Funcional: Liquid Glass (solo barras flotantes) ---------- */
 .apple-glass {
+  width: 100%;
+  max-width: 100%;
   background: var(--glass-bg);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   backdrop-filter: blur(24px) saturate(180%);
@@ -163,18 +174,24 @@ body {
   box-shadow: inset 0 1px 0 var(--glass-highlight);
 }
 
+.apple-desktop-nav {
+  display: none;
+}
+
 .apple-tabbar {
   position: fixed;
-  left: 50%;
+  left: 12px;
+  right: 12px;
+  margin: 0 auto;
   bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
-  transform: translateX(-50%);
   z-index: 40;
   display: flex;
   align-items: center;
   gap: 4px;
   padding: 5px;
   border-radius: 28px;
-  width: min(92vw, 380px);
+  max-width: 380px;
+  width: auto;
   background: var(--glass-bg);
   -webkit-backdrop-filter: blur(26px) saturate(180%);
   backdrop-filter: blur(26px) saturate(180%);
@@ -185,7 +202,8 @@ body {
 .apple-tabbar-item {
   flex: 1;
   min-height: 44px;
-  min-width: 44px;
+  min-width: 0;
+  padding: 4px 6px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -197,6 +215,9 @@ body {
   color: var(--label-2);
   font-size: 11px;
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   transition: background var(--dur-fast) ease-out, color var(--dur-fast) ease-out;
 }
@@ -210,6 +231,9 @@ body {
 @media (min-width: 900px) {
   .apple-tabbar {
     display: none;
+  }
+  .apple-desktop-nav {
+    display: inline-flex;
   }
 }
 
@@ -399,7 +423,23 @@ body {
   background-color: var(--bg-grouped);
   color: var(--label);
   font-family: var(--font);
-  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 84px);
+  overflow-x: clip;
+  max-width: 100%;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 92px);
+}
+
+/* Evitar que grids o tablas desborden el ancho móvil */
+.apple-theme .grid > *,
+.apple-theme main,
+.apple-theme aside,
+.apple-theme section {
+  min-width: 0;
+}
+
+.apple-theme input,
+.apple-theme select {
+  min-width: 0;
+  max-width: 100%;
 }
 
 @media (min-width: 900px) {
