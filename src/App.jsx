@@ -1205,11 +1205,15 @@ export default function App() {
           ? (cfg.proplineBaseUrl || THE_ODDS_API_BASE).replace(/\/+$/, '')
           : THE_ODDS_API_BASE;
 
-      const url = `${base}/sports/${sportKey}/odds/?apiKey=${encodeURIComponent(
-        key
-      )}&regions=eu,uk&markets=h2h,totals&oddsFormat=decimal`;
+      const makeUrl = (marketsParam) =>
+        `${base}/sports/${sportKey}/odds/?apiKey=${encodeURIComponent(
+          key
+        )}&regions=eu,uk&markets=${marketsParam}&oddsFormat=decimal`;
 
-      const res = await fetch(url, { method: 'GET' });
+      let res = await fetch(makeUrl('h2h,totals,btts'), { method: 'GET' });
+      if (res.status === 422) {
+        res = await fetch(makeUrl('h2h,totals'), { method: 'GET' });
+      }
       if (!res.ok) {
         throw new Error(`Error HTTP ${res.status} al consultar cuotas.`);
       }
@@ -1424,7 +1428,16 @@ export default function App() {
         oddsStatus: 'fallback',
         oddsLabel: 'Estimadas',
         statsError: '',
-        unlockOverride: false
+        unlockOverride: false,
+        oddsSources: {
+          h2h: false,
+          totals: false,
+          btts: false,
+          corners: false,
+          cards: false
+        },
+        cornersDataReal: false,
+        cardsDataReal: false
       },
       quant: {
         recencyWeight: 45,
@@ -1524,16 +1537,21 @@ export default function App() {
         let statsSourceNote = 'football-data.org';
         const errors = [];
 
-        // Helper para calcular splits reales (HOME/AWAY), últimos 5 y días de descanso desde /teams/{id}/matches
-        const analyzeTeamMatches = (resObj, teamId, venue) => {
+        // Helper para calcular splits reales (HOME/AWAY) filtrados por la MISMA competición, últimos 5 y descanso
+        const analyzeTeamMatches = (resObj, teamId, venue, leagueCode) => {
           if (resObj.status !== 'fulfilled' || !Array.isArray(resObj.value?.data?.matches)) return null;
           const allMatches = [...resObj.value.data.matches]
             .filter((m) => m.score?.fullTime?.home != null && m.score?.fullTime?.away != null)
             .sort((a, b) => new Date(b.utcDate) - new Date(a.utcDate));
           if (allMatches.length === 0) return null;
 
-          // Últimos 5 generales (forma reciente)
-          const last5 = allMatches.slice(0, 5);
+          // Filtrar primero solo partidos de la MISMA liga/competición (evita mezclar copas/amistosos)
+          const sameCompMatches = leagueCode
+            ? allMatches.filter((m) => m.competition?.code === leagueCode)
+            : allMatches;
+
+          const formPool = sameCompMatches.length >= 3 ? sameCompMatches : allMatches;
+          const last5 = formPool.slice(0, 5);
           let l5gf = 0;
           let l5ga = 0;
           last5.forEach((m) => {
@@ -1542,10 +1560,17 @@ export default function App() {
             l5ga += isH ? m.score.fullTime.away : m.score.fullTime.home;
           });
 
-          // Split específico de localía (HOME para local, AWAY para visita)
-          const venueMatches = allMatches.filter((m) =>
+          // Split específico de localía: primero misma competición, fallback a general si < 2 PJ
+          const sameCompVenue = sameCompMatches.filter((m) =>
             venue === 'HOME' ? m.homeTeam?.id === teamId : m.awayTeam?.id === teamId
           );
+          const usedSameComp = sameCompVenue.length >= 2;
+          const venueMatches = usedSameComp
+            ? sameCompVenue
+            : allMatches.filter((m) =>
+                venue === 'HOME' ? m.homeTeam?.id === teamId : m.awayTeam?.id === teamId
+              );
+
           let vPG = 0;
           let vPE = 0;
           let vPP = 0;
@@ -1562,7 +1587,7 @@ export default function App() {
             else vPP += 1;
           });
 
-          // Días de descanso desde el último partido jugado hasta la fecha del encuentro
+          // Días de descanso desde el último partido oficial (cualquier competición)
           let restDays = null;
           const lastDt = new Date(allMatches[0].utcDate);
           const matchDt = new Date(`${fixture.date}T12:00:00Z`);
@@ -1580,12 +1605,13 @@ export default function App() {
             venuePP: vPP,
             venueGF: venueMatches.length ? Number((vGF / venueMatches.length).toFixed(2)) : null,
             venueGA: venueMatches.length ? Number((vGA / venueMatches.length).toFixed(2)) : null,
+            usedSameComp,
             restDays
           };
         };
 
-        const hHistory = analyzeTeamMatches(homeRecRes, fixture.homeTeam.id, 'HOME');
-        const aHistory = analyzeTeamMatches(awayRecRes, fixture.awayTeam.id, 'AWAY');
+        const hHistory = analyzeTeamMatches(homeRecRes, fixture.homeTeam.id, 'HOME', compCode);
+        const aHistory = analyzeTeamMatches(awayRecRes, fixture.awayTeam.id, 'AWAY', compCode);
 
         let hTot = null;
         let aTot = null;
@@ -1747,7 +1773,7 @@ export default function App() {
 
             if (pref === 'average') {
               sourceName = 'Promedio Mercado';
-              const hArr = [], dArr = [], aArr = [], o25Arr = [], u25Arr = [];
+              const hArr = [], dArr = [], aArr = [], o25Arr = [], u25Arr = [], bttsYArr = [], bttsNArr = [];
               matchedEvent.bookmakers.forEach((bk) => {
                 const h2h = bk.markets?.find((m) => m.key === 'h2h');
                 if (h2h?.outcomes) {
@@ -1765,13 +1791,31 @@ export default function App() {
                   if (ov?.price) o25Arr.push(ov.price);
                   if (un?.price) u25Arr.push(un.price);
                 }
+                const bttsM = bk.markets?.find((m) => m.key === 'btts');
+                if (bttsM?.outcomes) {
+                  const by = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'yes');
+                  const bn = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'no');
+                  if (by?.price) bttsYArr.push(by.price);
+                  if (bn?.price) bttsNArr.push(bn.price);
+                }
               });
               const avg = (arr) => (arr.length ? Number((arr.reduce((x, y) => x + y, 0) / arr.length).toFixed(2)) : null);
-              if (avg(hArr)) baseMatch.odds.homeWin = avg(hArr);
-              if (avg(dArr)) baseMatch.odds.draw = avg(dArr);
-              if (avg(aArr)) baseMatch.odds.awayWin = avg(aArr);
-              if (avg(o25Arr)) baseMatch.odds.over25 = avg(o25Arr);
-              if (avg(u25Arr)) baseMatch.odds.under25 = avg(u25Arr);
+              if (avg(hArr) && avg(dArr) && avg(aArr)) {
+                baseMatch.odds.homeWin = avg(hArr);
+                baseMatch.odds.draw = avg(dArr);
+                baseMatch.odds.awayWin = avg(aArr);
+                baseMatch.dataProvenance.oddsSources.h2h = true;
+              }
+              if (avg(o25Arr) && avg(u25Arr)) {
+                baseMatch.odds.over25 = avg(o25Arr);
+                baseMatch.odds.under25 = avg(u25Arr);
+                baseMatch.dataProvenance.oddsSources.totals = true;
+              }
+              if (avg(bttsYArr) && avg(bttsNArr)) {
+                baseMatch.odds.bttsYes = avg(bttsYArr);
+                baseMatch.odds.bttsNo = avg(bttsNArr);
+                baseMatch.dataProvenance.oddsSources.btts = true;
+              }
             } else {
               chosenBookie =
                 matchedEvent.bookmakers.find((b) => b.key.toLowerCase().includes(pref)) ||
@@ -1782,16 +1826,32 @@ export default function App() {
                 const ho = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.home_team));
                 const ao = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.away_team));
                 const dr = h2h.outcomes.find((o) => o.name.toLowerCase() === 'draw');
-                if (ho?.price) baseMatch.odds.homeWin = Number(ho.price);
-                if (dr?.price) baseMatch.odds.draw = Number(dr.price);
-                if (ao?.price) baseMatch.odds.awayWin = Number(ao.price);
+                if (ho?.price && dr?.price && ao?.price) {
+                  baseMatch.odds.homeWin = Number(ho.price);
+                  baseMatch.odds.draw = Number(dr.price);
+                  baseMatch.odds.awayWin = Number(ao.price);
+                  baseMatch.dataProvenance.oddsSources.h2h = true;
+                }
               }
               const tot = chosenBookie.markets?.find((m) => m.key === 'totals');
               if (tot?.outcomes) {
                 const ov = tot.outcomes.find((o) => o.name === 'Over' && Number(o.point) === 2.5);
                 const un = tot.outcomes.find((o) => o.name === 'Under' && Number(o.point) === 2.5);
-                if (ov?.price) baseMatch.odds.over25 = Number(ov.price);
-                if (un?.price) baseMatch.odds.under25 = Number(un.price);
+                if (ov?.price && un?.price) {
+                  baseMatch.odds.over25 = Number(ov.price);
+                  baseMatch.odds.under25 = Number(un.price);
+                  baseMatch.dataProvenance.oddsSources.totals = true;
+                }
+              }
+              const bttsM = chosenBookie.markets?.find((m) => m.key === 'btts');
+              if (bttsM?.outcomes) {
+                const by = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'yes');
+                const bn = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'no');
+                if (by?.price && bn?.price) {
+                  baseMatch.odds.bttsYes = Number(by.price);
+                  baseMatch.odds.bttsNo = Number(bn.price);
+                  baseMatch.dataProvenance.oddsSources.btts = true;
+                }
               }
             }
 
@@ -1975,15 +2035,33 @@ export default function App() {
         statsError: '',
         unlockOverride: false
       };
-      const nextProv = { ...prevProv };
+      const nextProv = {
+        ...prevProv,
+        oddsSources: {
+          h2h: prevProv.oddsSources?.h2h ?? Boolean(prev.isDemo),
+          totals: prevProv.oddsSources?.totals ?? Boolean(prev.isDemo),
+          btts: prevProv.oddsSources?.btts ?? Boolean(prev.isDemo),
+          corners: prevProv.oddsSources?.corners ?? Boolean(prev.isDemo),
+          cards: prevProv.oddsSources?.cards ?? Boolean(prev.isDemo)
+        }
+      };
       if (section === 'step1' || section === 'step2') {
         nextProv.statsStatus = 'manual';
         nextProv.statsLabel = 'Manual';
         nextProv.statsError = '';
         nextProv.unlockOverride = false;
+      } else if (section === 'step4') {
+        nextProv.cornersDataReal = true;
+      } else if (section === 'step5') {
+        nextProv.cardsDataReal = true;
       } else if (section === 'odds') {
         nextProv.oddsStatus = 'manual';
         nextProv.oddsLabel = 'Manual';
+        if (['homeWin', 'draw', 'awayWin'].includes(field)) nextProv.oddsSources.h2h = true;
+        if (['over25', 'under25'].includes(field)) nextProv.oddsSources.totals = true;
+        if (['bttsYes', 'bttsNo'].includes(field)) nextProv.oddsSources.btts = true;
+        if (['over95Corners', 'under95Corners'].includes(field)) nextProv.oddsSources.corners = true;
+        if (['over45Cards', 'under45Cards'].includes(field)) nextProv.oddsSources.cards = true;
       }
       return {
         ...prev,
@@ -2252,33 +2330,70 @@ export default function App() {
       return { mlProbPct, features };
     };
 
+    const prov = activeMatch.dataProvenance || {};
+    const isDemoOrManual = Boolean(activeMatch.isDemo) || prov.statsStatus === 'manual';
+    const oddsSources = prov.oddsSources || {
+      h2h: isDemoOrManual || prov.oddsStatus === 'api_real' || prov.oddsStatus === 'manual',
+      totals: isDemoOrManual || prov.oddsStatus === 'api_real' || prov.oddsStatus === 'manual',
+      btts: isDemoOrManual,
+      corners: isDemoOrManual,
+      cards: isDemoOrManual
+    };
+    const cornersDataReal = isDemoOrManual || Boolean(prov.cornersDataReal);
+    const cardsDataReal = isDemoOrManual || Boolean(prov.cardsDataReal);
+
     const rawMarkets = [
-      { key: 'homeWin', label: `Victoria ${activeMatch.homeTeam.name} (1)`, group: '1X2', baseProb: pH, odd: odds.homeWin, fairMarket: dv1X2.fairPcts[0], vig: dv1X2.vigPct, sign: 1 },
-      { key: 'draw', label: 'Empate (X)', group: '1X2', baseProb: pD, odd: odds.draw, fairMarket: dv1X2.fairPcts[1], vig: dv1X2.vigPct, sign: 0 },
-      { key: 'awayWin', label: `Victoria ${activeMatch.awayTeam.name} (2)`, group: '1X2', baseProb: pA, odd: odds.awayWin, fairMarket: dv1X2.fairPcts[2], vig: dv1X2.vigPct, sign: -1 },
-      { key: 'over25', label: 'Más de 2.5 Goles', group: 'Goles', baseProb: pO25, odd: odds.over25, fairMarket: dvOU25.fairPcts[0], vig: dvOU25.vigPct, sign: 0.2 },
-      { key: 'under25', label: 'Menos de 2.5 Goles', group: 'Goles', baseProb: 100 - pO25, odd: odds.under25, fairMarket: dvOU25.fairPcts[1], vig: dvOU25.vigPct, sign: -0.2 },
-      { key: 'bttsYes', label: 'Ambos Marcan (Sí)', group: 'Goles', baseProb: pBTTS, odd: odds.bttsYes, fairMarket: dvBTTS.fairPcts[0], vig: dvBTTS.vigPct, sign: 0.1 },
-      { key: 'bttsNo', label: 'Ambos Marcan (No)', group: 'Goles', baseProb: 100 - pBTTS, odd: odds.bttsNo, fairMarket: dvBTTS.fairPcts[1], vig: dvBTTS.vigPct, sign: -0.1 },
-      { key: 'over95Corners', label: 'Más de 9.5 Córners (NB)', group: 'Córners', baseProb: pO95C, odd: odds.over95Corners, fairMarket: dvCorners.fairPcts[0], vig: dvCorners.vigPct, sign: 0.1 },
-      { key: 'under95Corners', label: 'Menos de 9.5 Córners (NB)', group: 'Córners', baseProb: 100 - pO95C, odd: odds.under95Corners, fairMarket: dvCorners.fairPcts[1], vig: dvCorners.vigPct, sign: -0.1 },
-      { key: 'over45Cards', label: 'Más de 4.5 Tarjetas (NB)', group: 'Tarjetas', baseProb: pO45K, odd: odds.over45Cards, fairMarket: dvCards.fairPcts[0], vig: dvCards.vigPct, sign: 0 },
-      { key: 'under45Cards', label: 'Menos de 4.5 Tarjetas (NB)', group: 'Tarjetas', baseProb: 100 - pO45K, odd: odds.under45Cards, fairMarket: dvCards.fairPcts[1], vig: dvCards.vigPct, sign: 0 }
+      { key: 'homeWin', label: `Victoria ${activeMatch.homeTeam.name} (1)`, group: '1X2', oddsGroup: 'h2h', baseProb: pH, odd: odds.homeWin, fairMarket: dv1X2.fairPcts[0], vig: dv1X2.vigPct, sign: 1 },
+      { key: 'draw', label: 'Empate (X)', group: '1X2', oddsGroup: 'h2h', baseProb: pD, odd: odds.draw, fairMarket: dv1X2.fairPcts[1], vig: dv1X2.vigPct, sign: 0 },
+      { key: 'awayWin', label: `Victoria ${activeMatch.awayTeam.name} (2)`, group: '1X2', oddsGroup: 'h2h', baseProb: pA, odd: odds.awayWin, fairMarket: dv1X2.fairPcts[2], vig: dv1X2.vigPct, sign: -1 },
+      { key: 'over25', label: 'Más de 2.5 Goles', group: 'Goles', oddsGroup: 'totals', baseProb: pO25, odd: odds.over25, fairMarket: dvOU25.fairPcts[0], vig: dvOU25.vigPct, sign: 0.2 },
+      { key: 'under25', label: 'Menos de 2.5 Goles', group: 'Goles', oddsGroup: 'totals', baseProb: 100 - pO25, odd: odds.under25, fairMarket: dvOU25.fairPcts[1], vig: dvOU25.vigPct, sign: -0.2 },
+      { key: 'bttsYes', label: 'Ambos Marcan (Sí)', group: 'Goles', oddsGroup: 'btts', baseProb: pBTTS, odd: odds.bttsYes, fairMarket: dvBTTS.fairPcts[0], vig: dvBTTS.vigPct, sign: 0.1 },
+      { key: 'bttsNo', label: 'Ambos Marcan (No)', group: 'Goles', oddsGroup: 'btts', baseProb: 100 - pBTTS, odd: odds.bttsNo, fairMarket: dvBTTS.fairPcts[1], vig: dvBTTS.vigPct, sign: -0.1 },
+      { key: 'over95Corners', label: 'Más de 9.5 Córners (NB)', group: 'Córners', oddsGroup: 'corners', baseProb: pO95C, odd: odds.over95Corners, fairMarket: dvCorners.fairPcts[0], vig: dvCorners.vigPct, sign: 0.1 },
+      { key: 'under95Corners', label: 'Menos de 9.5 Córners (NB)', group: 'Córners', oddsGroup: 'corners', baseProb: 100 - pO95C, odd: odds.under95Corners, fairMarket: dvCorners.fairPcts[1], vig: dvCorners.vigPct, sign: -0.1 },
+      { key: 'over45Cards', label: 'Más de 4.5 Tarjetas (NB)', group: 'Tarjetas', oddsGroup: 'cards', baseProb: pO45K, odd: odds.over45Cards, fairMarket: dvCards.fairPcts[0], vig: dvCards.vigPct, sign: 0 },
+      { key: 'under45Cards', label: 'Menos de 4.5 Tarjetas (NB)', group: 'Tarjetas', oddsGroup: 'cards', baseProb: 100 - pO45K, odd: odds.under45Cards, fairMarket: dvCards.fairPcts[1], vig: dvCards.vigPct, sign: 0 }
     ];
 
     const markets = rawMarkets.map((m) => {
       const baseP = Number(m.baseProb.toFixed(1));
       const { mlProbPct, features } = applyML(baseP, m.fairMarket, m.sign);
-      const activeProb = useHybridML ? mlProbPct : baseP;
+      const modelProb = useHybridML ? mlProbPct : baseP;
+      const hasRealOdds = Boolean(oddsSources[m.oddsGroup]);
+      const hasRealStats =
+        m.group === 'Córners'
+          ? cornersDataReal
+          : m.group === 'Tarjetas'
+          ? cardsDataReal
+          : true;
+
+      // Anclaje con probabilidad de mercado limpia (65% Modelo / 35% De-Vig) solo cuando la cuota es Real
+      const isMarketAnchored = hasRealOdds && m.fairMarket > 0 && m.fairMarket < 100;
+      const activeProb = isMarketAnchored
+        ? Number((modelProb * 0.65 + m.fairMarket * 0.35).toFixed(1))
+        : modelProb;
       const mlDelta = Number((mlProbPct - baseP).toFixed(1));
       const calc = computeEVAndKelly(activeProb, m.odd, kellyFraction, maxStakeCap);
       const contraReason = contradicted.get(m.key) || null;
+
+      let unverifiedBlockReason = null;
+      if (!hasRealStats && !hasRealOdds) {
+        unverifiedBlockReason = `Bloqueado: ${m.group} usa promedios y cuotas estimadas. Edita el paso correspondiente y la cuota real para evaluar +EV.`;
+      } else if (!hasRealStats) {
+        unverifiedBlockReason = `Bloqueado: ${m.group} usa promedios base genéricos (no vienen en API gratis). Ingresa datos reales en el paso correspondiente.`;
+      } else if (!hasRealOdds) {
+        unverifiedBlockReason = `Bloqueado: cuota estimada (@${m.odd.toFixed(2)}). Ingresa o sincroniza una cuota real para evaluar +EV.`;
+      }
 
       let verdict = 'avoid';
       let reason = '';
       if (contraReason) {
         verdict = 'avoid';
         reason = `Trampa detectada (Paso 06): ${contraReason}`;
+      } else if (unverifiedBlockReason) {
+        verdict = 'avoid';
+        reason = unverifiedBlockReason;
       } else if (calc.evPct >= 3.0) {
         verdict = 'recommended';
         reason = `+${calc.evPct}% EV sobre mercado limpio (${m.fairMarket}%).`;
@@ -2294,7 +2409,12 @@ export default function App() {
         ...m,
         baseProb: baseP,
         mlProb: mlProbPct,
+        modelProb,
         prob: activeProb,
+        hasRealOdds,
+        hasRealStats,
+        isMarketAnchored,
+        unverifiedBlockReason,
         mlDelta,
         features,
         ...calc,
@@ -3062,8 +3182,26 @@ export default function App() {
                           </div>
                         )}
                         <div className="flex items-start justify-between gap-2">
-                          <span className="text-xs font-semibold text-white">{m.label}</span>
-                          <span className="font-mono tabular-nums text-xs font-semibold text-emerald-400">
+                          <div className="space-y-1">
+                            <span className="text-xs font-semibold text-white block">{m.label}</span>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span
+                                className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                                  m.hasRealOdds
+                                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                                    : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                                }`}
+                              >
+                                {m.hasRealOdds ? 'Cuota Real' : 'Cuota Estimada'}
+                              </span>
+                              {m.isMarketAnchored && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border bg-sky-500/10 text-sky-400 border-sky-500/30">
+                                  Anclada 65/35
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <span className="font-mono tabular-nums text-xs font-semibold text-emerald-400 shrink-0">
                             @{m.odd.toFixed(2)}
                           </span>
                         </div>
@@ -3139,9 +3277,20 @@ export default function App() {
                         key={m.key}
                         className="p-2.5 rounded-lg bg-amber-500/5 border border-amber-500/20 space-y-1"
                       >
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-medium text-zinc-100">{m.label}</span>
-                          <span className="font-mono tabular-nums text-xs text-amber-400">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-xs font-medium text-zinc-100 truncate">{m.label}</span>
+                            <span
+                              className={`text-[9px] font-mono px-1 py-0.5 rounded border shrink-0 ${
+                                m.hasRealOdds
+                                  ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                                  : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                              }`}
+                            >
+                              {m.hasRealOdds ? 'Real' : 'Est.'}
+                            </span>
+                          </div>
+                          <span className="font-mono tabular-nums text-xs text-amber-400 shrink-0">
                             +{m.evPct}% EV
                           </span>
                         </div>
@@ -3175,11 +3324,22 @@ export default function App() {
                       className="p-2.5 rounded-lg bg-[#18181B] border border-[#27272A] space-y-1"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-zinc-400 line-through">
-                          {m.label}
-                        </span>
-                        <span className="font-mono tabular-nums text-[11px] text-rose-400">
-                          {m.evPct}% EV
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="text-xs font-medium text-zinc-400 line-through truncate">
+                            {m.label}
+                          </span>
+                          <span
+                            className={`text-[9px] font-mono px-1 py-0.5 rounded border shrink-0 ${
+                              m.hasRealOdds
+                                ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
+                                : 'bg-amber-500/10 text-amber-400 border-amber-500/30'
+                            }`}
+                          >
+                            {m.hasRealOdds ? 'Real' : 'Estimada'}
+                          </span>
+                        </div>
+                        <span className="font-mono tabular-nums text-[11px] text-rose-400 shrink-0">
+                          {m.unverifiedBlockReason ? 'Bloq.' : `${m.evPct}% EV`}
                         </span>
                       </div>
                       <p className="text-[11px] text-zinc-500 leading-tight">{m.reason}</p>
