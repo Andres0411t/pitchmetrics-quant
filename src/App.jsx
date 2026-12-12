@@ -2322,8 +2322,8 @@ export default function App() {
   // ==========================================================================
   return (
     <div className="apple-theme min-h-screen antialiased">
-      {/* HEADER — Capa funcional (Liquid Glass) */}
-      <header className="sticky top-0 z-30 apple-glass">
+      {/* HEADER DESKTOP — Capa funcional (Liquid Glass, oculto en móvil < 900px) */}
+      <header className="apple-desktop-header sticky top-0 z-30 apple-glass">
         <div className="max-w-[1640px] mx-auto px-3 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2.5 min-w-0 flex-1 md:flex-initial">
             <div
@@ -2410,6 +2410,21 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* BOTÓN FLOTANTE DE AJUSTES API EN MÓVIL (< 900px) */}
+      <button
+        type="button"
+        aria-label="Configurar APIs"
+        onClick={() => {
+          setDraftConfig({ ...apiConfig });
+          setApiTestMessage(null);
+          setCacheMessage('');
+          setShowSettingsModal(true);
+        }}
+        className="apple-mobile-settings-btn"
+      >
+        <Settings className="w-5 h-5" />
+      </button>
 
       {/* TAB BAR FLOTANTE MÓVIL — Liquid Glass (< 900px) */}
       <nav aria-label="Navegación móvil" className="apple-tabbar">
