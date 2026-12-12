@@ -82,13 +82,16 @@ const LEAGUES = [
 
 const COMPETITION_TO_ODDS_SPORT = {
   PL: 'soccer_epl',
+  ELC: 'soccer_efl_champ',
   PD: 'soccer_spain_la_liga',
   BL1: 'soccer_germany_bundesliga',
+  BL2: 'soccer_germany_bundesliga2',
   SA: 'soccer_italy_serie_a',
   FL1: 'soccer_france_ligue_one',
   CL: 'soccer_uefa_champs_league',
   PPL: 'soccer_portugal_primeira_liga',
-  DED: 'soccer_netherlands_eredivisie'
+  DED: 'soccer_netherlands_eredivisie',
+  BSA: 'soccer_brazil_campeonato'
 };
 
 // ============================================================================
@@ -1504,12 +1507,12 @@ export default function App() {
             ? fetchFootballData(`/competitions/${compCode}/standings`, `fd_stand_${compCode}`)
             : Promise.reject(new Error('Sin código de competición.')),
           fetchFootballData(
-            `/teams/${fixture.homeTeam.id}/matches?status=FINISHED&limit=5`,
-            `fd_last5_${fixture.homeTeam.id}`
+            `/teams/${fixture.homeTeam.id}/matches?status=FINISHED&limit=20`,
+            `fd_last20_${fixture.homeTeam.id}`
           ),
           fetchFootballData(
-            `/teams/${fixture.awayTeam.id}/matches?status=FINISHED&limit=5`,
-            `fd_last5_${fixture.awayTeam.id}`
+            `/teams/${fixture.awayTeam.id}/matches?status=FINISHED&limit=20`,
+            `fd_last20_${fixture.awayTeam.id}`
           ),
           oddsSportKey && apiConfig.oddsApiKey
             ? fetchOddsApi(oddsSportKey, `odds_${apiConfig.oddsProvider}_${oddsSportKey}`)
@@ -1518,7 +1521,74 @@ export default function App() {
 
         let homeValid = false;
         let awayValid = false;
+        let statsSourceNote = 'football-data.org';
         const errors = [];
+
+        // Helper para calcular splits reales (HOME/AWAY), últimos 5 y días de descanso desde /teams/{id}/matches
+        const analyzeTeamMatches = (resObj, teamId, venue) => {
+          if (resObj.status !== 'fulfilled' || !Array.isArray(resObj.value?.data?.matches)) return null;
+          const allMatches = [...resObj.value.data.matches]
+            .filter((m) => m.score?.fullTime?.home != null && m.score?.fullTime?.away != null)
+            .sort((a, b) => new Date(b.utcDate) - new Date(a.utcDate));
+          if (allMatches.length === 0) return null;
+
+          // Últimos 5 generales (forma reciente)
+          const last5 = allMatches.slice(0, 5);
+          let l5gf = 0;
+          let l5ga = 0;
+          last5.forEach((m) => {
+            const isH = m.homeTeam?.id === teamId;
+            l5gf += isH ? m.score.fullTime.home : m.score.fullTime.away;
+            l5ga += isH ? m.score.fullTime.away : m.score.fullTime.home;
+          });
+
+          // Split específico de localía (HOME para local, AWAY para visita)
+          const venueMatches = allMatches.filter((m) =>
+            venue === 'HOME' ? m.homeTeam?.id === teamId : m.awayTeam?.id === teamId
+          );
+          let vPG = 0;
+          let vPE = 0;
+          let vPP = 0;
+          let vGF = 0;
+          let vGA = 0;
+          venueMatches.forEach((m) => {
+            const isH = m.homeTeam?.id === teamId;
+            const gf = isH ? m.score.fullTime.home : m.score.fullTime.away;
+            const ga = isH ? m.score.fullTime.away : m.score.fullTime.home;
+            vGF += gf;
+            vGA += ga;
+            if (gf > ga) vPG += 1;
+            else if (gf === ga) vPE += 1;
+            else vPP += 1;
+          });
+
+          // Días de descanso desde el último partido jugado hasta la fecha del encuentro
+          let restDays = null;
+          const lastDt = new Date(allMatches[0].utcDate);
+          const matchDt = new Date(`${fixture.date}T12:00:00Z`);
+          if (!Number.isNaN(lastDt.getTime()) && !Number.isNaN(matchDt.getTime())) {
+            const diff = Math.round((matchDt - lastDt) / (1000 * 60 * 60 * 24));
+            if (diff >= 1 && diff <= 21) restDays = diff;
+          }
+
+          return {
+            last5GF: Number((l5gf / last5.length).toFixed(2)),
+            last5GA: Number((l5ga / last5.length).toFixed(2)),
+            venuePJ: venueMatches.length,
+            venuePG: vPG,
+            venuePE: vPE,
+            venuePP: vPP,
+            venueGF: venueMatches.length ? Number((vGF / venueMatches.length).toFixed(2)) : null,
+            venueGA: venueMatches.length ? Number((vGA / venueMatches.length).toFixed(2)) : null,
+            restDays
+          };
+        };
+
+        const hHistory = analyzeTeamMatches(homeRecRes, fixture.homeTeam.id, 'HOME');
+        const aHistory = analyzeTeamMatches(awayRecRes, fixture.awayTeam.id, 'AWAY');
+
+        let hTot = null;
+        let aTot = null;
 
         if (standRes.status === 'fulfilled' && standRes.value?.data?.standings) {
           const standings = standRes.value.data.standings;
@@ -1528,9 +1598,10 @@ export default function App() {
 
           const hRow = homeTable.find((r) => r.team?.id === fixture.homeTeam.id);
           const aRow = awayTable.find((r) => r.team?.id === fixture.awayTeam.id);
-          const hTot = totalTable.find((r) => r.team?.id === fixture.homeTeam.id);
-          const aTot = totalTable.find((r) => r.team?.id === fixture.awayTeam.id);
+          hTot = totalTable.find((r) => r.team?.id === fixture.homeTeam.id) || null;
+          aTot = totalTable.find((r) => r.team?.id === fixture.awayTeam.id) || null;
 
+          // Prioridad 1: Tabla HOME/AWAY si el plan de API la incluye
           if (hRow && hRow.playedGames > 0) {
             homeValid = true;
             const gf = hRow.goalsFor / hRow.playedGames;
@@ -1545,8 +1616,6 @@ export default function App() {
             baseMatch.step1.homeRecentGA = Number(ga.toFixed(2));
             baseMatch.step2.homeXGF = Number((gf * 0.96).toFixed(2));
             baseMatch.step2.homeXGA = Number((ga * 0.98).toFixed(2));
-          } else {
-            errors.push(`Sin splits de local en tabla para ${fixture.homeTeam.name}.`);
           }
 
           if (aRow && aRow.playedGames > 0) {
@@ -1563,11 +1632,9 @@ export default function App() {
             baseMatch.step1.awayRecentGA = Number(ga.toFixed(2));
             baseMatch.step2.awayXGF = Number((gf * 0.96).toFixed(2));
             baseMatch.step2.awayXGA = Number((ga * 0.98).toFixed(2));
-          } else {
-            errors.push(`Sin splits de visita en tabla para ${fixture.awayTeam.name}.`);
           }
 
-          // Derivar Elo dinámico desde PPG y diferencia de goles
+          // Derivar Elo dinámico desde PPG y diferencia de goles (tabla TOTAL real)
           if (hTot && hTot.playedGames > 0) {
             const ppg = hTot.points / hTot.playedGames;
             const gdPg = hTot.goalDifference / hTot.playedGames;
@@ -1582,42 +1649,84 @@ export default function App() {
           errors.push(standRes.reason?.message || 'Error al obtener tabla de football-data.org.');
         }
 
-        // Últimos 5 partidos reales (Home & Away)
-        const computeLast5 = (resObj, teamId) => {
-          if (resObj.status !== 'fulfilled' || !Array.isArray(resObj.value?.data?.matches)) return null;
-          const list = resObj.value.data.matches.slice(0, 5);
-          if (list.length === 0) return null;
-          let gf = 0;
-          let ga = 0;
-          list.forEach((m) => {
-            const isHome = m.homeTeam?.id === teamId;
-            const hGoals = m.score?.fullTime?.home ?? 0;
-            const aGoals = m.score?.fullTime?.away ?? 0;
-            gf += isHome ? hGoals : aGoals;
-            ga += isHome ? aGoals : hGoals;
-          });
-          return { gf: Number((gf / list.length).toFixed(2)), ga: Number((ga / list.length).toFixed(2)) };
-        };
-
-        const hL5 = computeLast5(homeRecRes, fixture.homeTeam.id);
-        if (hL5) {
-          baseMatch.step1.homeRecentGF = hL5.gf;
-          baseMatch.step1.homeRecentGA = hL5.ga;
+        // Prioridad 2 (Plan Gratis football-data.org): splits HOME/AWAY reales desde últimos 20 partidos
+        if (!homeValid && hHistory && hHistory.venuePJ >= 2) {
+          homeValid = true;
+          statsSourceNote = 'football-data.org (Historial Local/Visita)';
+          baseMatch.step1.homePJ = hHistory.venuePJ;
+          baseMatch.step1.homePG = hHistory.venuePG;
+          baseMatch.step1.homePE = hHistory.venuePE;
+          baseMatch.step1.homePP = hHistory.venuePP;
+          baseMatch.step1.homeGF = hHistory.venueGF;
+          baseMatch.step1.homeGA = hHistory.venueGA;
+          baseMatch.step2.homeXGF = Number((hHistory.venueGF * 0.96).toFixed(2));
+          baseMatch.step2.homeXGA = Number((hHistory.venueGA * 0.98).toFixed(2));
+        } else if (!homeValid && hTot && hTot.playedGames > 0) {
+          // Prioridad 3: Tabla TOTAL real cuando hay pocos partidos en historial
+          homeValid = true;
+          statsSourceNote = 'football-data.org (Tabla Total)';
+          const gf = hTot.goalsFor / hTot.playedGames;
+          const ga = hTot.goalsAgainst / hTot.playedGames;
+          baseMatch.step1.homePJ = hTot.playedGames;
+          baseMatch.step1.homePG = hTot.won;
+          baseMatch.step1.homePE = hTot.draw;
+          baseMatch.step1.homePP = hTot.lost;
+          baseMatch.step1.homeGF = Number(gf.toFixed(2));
+          baseMatch.step1.homeGA = Number(ga.toFixed(2));
+          baseMatch.step2.homeXGF = Number((gf * 0.96).toFixed(2));
+          baseMatch.step2.homeXGA = Number((ga * 0.98).toFixed(2));
+        } else if (!homeValid) {
+          errors.push(`Sin estadísticas reales para ${fixture.homeTeam.name}.`);
         }
-        const aL5 = computeLast5(awayRecRes, fixture.awayTeam.id);
-        if (aL5) {
-          baseMatch.step1.awayRecentGF = aL5.gf;
-          baseMatch.step1.awayRecentGA = aL5.ga;
+
+        if (!awayValid && aHistory && aHistory.venuePJ >= 2) {
+          awayValid = true;
+          statsSourceNote = 'football-data.org (Historial Local/Visita)';
+          baseMatch.step1.awayPJ = aHistory.venuePJ;
+          baseMatch.step1.awayPG = aHistory.venuePG;
+          baseMatch.step1.awayPE = aHistory.venuePE;
+          baseMatch.step1.awayPP = aHistory.venuePP;
+          baseMatch.step1.awayGF = aHistory.venueGF;
+          baseMatch.step1.awayGA = aHistory.venueGA;
+          baseMatch.step2.awayXGF = Number((aHistory.venueGF * 0.96).toFixed(2));
+          baseMatch.step2.awayXGA = Number((aHistory.venueGA * 0.98).toFixed(2));
+        } else if (!awayValid && aTot && aTot.playedGames > 0) {
+          awayValid = true;
+          statsSourceNote = 'football-data.org (Tabla Total)';
+          const gf = aTot.goalsFor / aTot.playedGames;
+          const ga = aTot.goalsAgainst / aTot.playedGames;
+          baseMatch.step1.awayPJ = aTot.playedGames;
+          baseMatch.step1.awayPG = aTot.won;
+          baseMatch.step1.awayPE = aTot.draw;
+          baseMatch.step1.awayPP = aTot.lost;
+          baseMatch.step1.awayGF = Number(gf.toFixed(2));
+          baseMatch.step1.awayGA = Number(ga.toFixed(2));
+          baseMatch.step2.awayXGF = Number((gf * 0.96).toFixed(2));
+          baseMatch.step2.awayXGA = Number((ga * 0.98).toFixed(2));
+        } else if (!awayValid) {
+          errors.push(`Sin estadísticas reales para ${fixture.awayTeam.name}.`);
+        }
+
+        // Forma reciente (últimos 5 partidos reales) y días de descanso reales
+        if (hHistory) {
+          baseMatch.step1.homeRecentGF = hHistory.last5GF;
+          baseMatch.step1.homeRecentGA = hHistory.last5GA;
+          if (hHistory.restDays != null) baseMatch.quant.homeRestDays = hHistory.restDays;
+        }
+        if (aHistory) {
+          baseMatch.step1.awayRecentGF = aHistory.last5GF;
+          baseMatch.step1.awayRecentGA = aHistory.last5GA;
+          if (aHistory.restDays != null) baseMatch.quant.awayRestDays = aHistory.restDays;
         }
 
         if (homeValid && awayValid) {
           baseMatch.dataProvenance.statsStatus = 'api_real';
-          baseMatch.dataProvenance.statsLabel = 'football-data.org';
+          baseMatch.dataProvenance.statsLabel = statsSourceNote;
           baseMatch.dataProvenance.statsError = '';
         } else {
           baseMatch.dataProvenance.statsStatus = 'api_fallback';
           baseMatch.dataProvenance.statsLabel = 'Estimadas / Respaldo';
-          baseMatch.dataProvenance.statsError = errors.join(' • ') || 'No se encontraron splits HOME/AWAY.';
+          baseMatch.dataProvenance.statsError = errors.join(' • ') || 'No se encontraron estadísticas reales.';
         }
 
         // Cuotas reales desde The Odds API / PropLine
@@ -1810,7 +1919,11 @@ export default function App() {
       setActiveMatch(baseMatch);
       setMatchDetailsNotice(
         baseMatch.dataProvenance.statsStatus === 'api_real'
-          ? `Datos sincronizados (${baseMatch.dataProvenance.statsLabel}).`
+          ? `API Real: Paso 1 (splits, últimos 5, Elo y descanso) desde ${baseMatch.dataProvenance.statsLabel}${
+              baseMatch.dataProvenance.oddsStatus === 'api_real'
+                ? ` • Cuotas 1X2/O2.5 desde ${baseMatch.dataProvenance.oddsLabel}`
+                : ' • Cuotas estimadas (sin evento en Odds API)'
+            }. Pasos 2–6 usan base calibrada/manual (no incluidos en plan gratis).`
           : 'Alerta: sin estadísticas reales de API. Recomendaciones bloqueadas en Modo Seguro.'
       );
     } catch (err) {
