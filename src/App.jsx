@@ -224,6 +224,16 @@ function getFormattedDate(offsetDays = 0) {
   return `${year}-${month}-${day}`;
 }
 
+function addDaysToIsoDate(isoDate, days = 1) {
+  const [y, m, d] = String(isoDate || '').split('-').map(Number);
+  if (!y || !m || !d) return isoDate;
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
 function getCache(key) {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_CACHE_PREFIX + key);
@@ -1037,6 +1047,7 @@ export default function App() {
 
   // Filtros de calendario
   const [selectedDate, setSelectedDate] = useState(getFormattedDate(0));
+  const [dateRangeDays, setDateRangeDays] = useState(1);
   const [selectedLeague, setSelectedLeague] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -1313,12 +1324,21 @@ export default function App() {
 
     try {
       if (isDualLive) {
+        // En football-data.org v4, dateTo es EXCLUSIVO: dateFrom === dateTo devuelve 0 partidos.
+        const effectiveRange = Math.max(1, Number(dateRangeDays) || 1);
+        const dateTo = addDaysToIsoDate(selectedDate, effectiveRange);
         const { data } = await fetchFootballData(
-          `/matches?dateFrom=${selectedDate}&dateTo=${selectedDate}`,
-          `fd_matches_${selectedDate}`
+          `/matches?dateFrom=${selectedDate}&dateTo=${dateTo}`,
+          `fd_matches_v2_${selectedDate}_${effectiveRange}`
         );
         const mapped = (data?.matches || []).map((m) => {
           const dt = new Date(m.utcDate);
+          const matchDate = m.utcDate ? m.utcDate.slice(0, 10) : selectedDate;
+          const timeStr = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          const kickoffLabel =
+            effectiveRange > 1
+              ? `${dt.toLocaleDateString([], { day: '2-digit', month: '2-digit' })} ${timeStr}`
+              : timeStr;
           return {
             id: `fd-${m.id}`,
             source: 'football-data',
@@ -1328,8 +1348,8 @@ export default function App() {
             competitionCode: m.competition?.code || '',
             leagueName: m.competition?.name || 'Competición',
             season: m.season?.startDate ? Number(m.season.startDate.slice(0, 4)) : 2026,
-            date: selectedDate,
-            kickoff: dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            date: matchDate,
+            kickoff: kickoffLabel,
             status: m.status,
             homeTeam: { id: m.homeTeam?.id, name: m.homeTeam?.shortName || m.homeTeam?.name || 'Local', fullName: m.homeTeam?.name || '', logo: m.homeTeam?.crest || '' },
             awayTeam: { id: m.awayTeam?.id, name: m.awayTeam?.shortName || m.awayTeam?.name || 'Visita', fullName: m.awayTeam?.name || '', logo: m.awayTeam?.crest || '' }
@@ -1374,7 +1394,7 @@ export default function App() {
     } finally {
       setLoadingFixtures(false);
     }
-  }, [isLiveMode, isDualLive, isApiFootballLive, selectedDate, fetchFootballData, fetchApiFootball]);
+  }, [isLiveMode, isDualLive, isApiFootballLive, selectedDate, dateRangeDays, fetchFootballData, fetchApiFootball]);
 
   useEffect(() => {
     loadFixturesForDate();
@@ -2466,6 +2486,26 @@ export default function App() {
                 </select>
               </div>
 
+              {isDualLive && (
+                <div className="apple-segmented w-full grid grid-cols-3">
+                  {[
+                    { days: 1, label: '1 día' },
+                    { days: 3, label: '3 días' },
+                    { days: 7, label: '7 días' }
+                  ].map((opt) => (
+                    <button
+                      key={opt.days}
+                      type="button"
+                      aria-pressed={dateRangeDays === opt.days}
+                      onClick={() => setDateRangeDays(opt.days)}
+                      className="!min-h-[28px] !text-[11px] !px-2 w-full"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-2" />
                 <input
@@ -2495,8 +2535,19 @@ export default function App() {
                   </button>
                 </div>
               ) : filteredFixtures.length === 0 ? (
-                <div className="p-6 text-center text-xs text-zinc-500">
-                  No hay partidos para esta fecha/filtro.
+                <div className="p-6 text-center space-y-2.5">
+                  <p className="text-xs text-zinc-500">
+                    No hay partidos para esta fecha/filtro.
+                  </p>
+                  {isDualLive && dateRangeDays < 7 && (
+                    <button
+                      type="button"
+                      onClick={() => setDateRangeDays(7)}
+                      className="apple-btn apple-btn-tinted !min-h-[32px] !text-xs"
+                    >
+                      Ver próximos 7 días
+                    </button>
+                  )}
                 </div>
               ) : (
                 filteredFixtures.map((fix) => {
