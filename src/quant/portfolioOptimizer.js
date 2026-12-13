@@ -840,7 +840,7 @@ export function optimizeParlays(matchEntries, profile, options = {}) {
 
     results.push({
       id: legs.map((l) => `${l.matchId}:${l.marketKey}`).join('|'),
-      legs,
+      legs: [...legs],
       legCount: legs.length,
       jointProbPct: Number(jointProbPct.toFixed(1)),
       combinedOdd: Number(combinedOdd.toFixed(2)),
