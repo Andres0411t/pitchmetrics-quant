@@ -5,8 +5,7 @@ import {
   Layers,
   Lock,
   Plus,
-  Shield,
-  TrendingUp
+  Shield
 } from 'lucide-react';
 import { RISK_PROFILES, optimizeParlays } from '../quant/portfolioOptimizer';
 
@@ -216,28 +215,37 @@ export default function ParlayOptimizerTab({
                       </span>
                     </div>
 
-                    {/* PATAS DE LA COMBINADA */}
+                    {/* PATAS DE LA COMBINADA — QUÉ APOSTAR EN CADA PARTIDO */}
                     <div className="space-y-2">
-                      {parlay.legs.map((leg) => (
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 block">
+                        Selecciones a apostar ({parlay.legCount})
+                      </span>
+                      {parlay.legs.map((leg, legIdx) => (
                         <div
                           key={`${leg.matchId}-${leg.marketKey}`}
-                          className="p-2.5 rounded-lg bg-[#18181B] border border-[#27272A] flex items-center justify-between gap-2"
+                          className="p-3 rounded-lg bg-[#18181B] border border-[#27272A] flex items-start justify-between gap-3"
                         >
-                          <div className="min-w-0">
+                          <div className="min-w-0 space-y-1">
                             <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#09090B] border border-[#27272A] text-zinc-300 shrink-0">
+                                Pata {legIdx + 1}
+                              </span>
                               <Shield className="w-3 h-3 shrink-0" />
                               <span className="truncate">{leg.matchLabel}</span>
                             </div>
-                            <span className="text-xs font-semibold text-white block truncate mt-0.5">
-                              {leg.marketLabel}
+                            <span className="text-[13px] font-semibold text-white block leading-snug">
+                              Apostar: {leg.marketLabel}
+                            </span>
+                            <span className="text-[10px] text-zinc-500 block">
+                              {leg.leagueName} · Probabilidad modelo {leg.probPct}%
                             </span>
                           </div>
                           <div className="text-right font-mono shrink-0">
-                            <span className="text-xs font-semibold text-emerald-400 block">
+                            <span className="text-xs font-bold text-emerald-400 block">
                               @{leg.odd.toFixed(2)}
                             </span>
                             <span className="text-[10px] text-zinc-400">
-                              {leg.probPct}% prob
+                              {leg.evPct >= 0 ? `+${leg.evPct}%` : `${leg.evPct}%`} EV
                             </span>
                           </div>
                         </div>
@@ -265,15 +273,25 @@ export default function ParlayOptimizerTab({
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between pt-2.5 border-t border-[#27272A]">
-                    <div className="flex items-center gap-1.5 text-xs font-mono text-emerald-400">
-                      <TrendingUp className="w-3.5 h-3.5" />
-                      <span>{formatMoney((bankroll * parlay.stakePct) / 100)}</span>
+                  {/* MONTO EXACTO A APOSTAR Y RETORNO POTENCIAL */}
+                  <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="space-y-0.5">
+                      <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400 block">
+                        Monto sugerido a apostar ({parlay.stakePct}% bankroll)
+                      </span>
+                      <div className="flex flex-wrap items-baseline gap-2 font-mono">
+                        <span className="text-sm font-bold text-white">
+                          {formatMoney((bankroll * parlay.stakePct) / 100)}
+                        </span>
+                        <span className="text-[11px] text-zinc-400">
+                          → Retorno potencial: {formatMoney(((bankroll * parlay.stakePct) / 100) * parlay.combinedOdd)}
+                        </span>
+                      </div>
                     </div>
                     <button
                       type="button"
                       onClick={() => onSaveParlayToTracker(parlay)}
-                      className="apple-btn apple-btn-prominent !min-h-[32px] !px-3 !text-xs"
+                      className="apple-btn apple-btn-prominent !min-h-[34px] !px-3.5 !text-xs shrink-0"
                     >
                       <Plus className="w-3.5 h-3.5" /> Enviar a Bitácora
                     </button>

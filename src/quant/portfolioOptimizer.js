@@ -364,6 +364,9 @@ export function optimizeParlays(matchEntries, profile) {
       parlayKellyFrac,
       profile.parlayMaxStakePct
     );
+    // Piso operativo mínimo (0.25%) cuando EV combinado > 0 para evitar stakes redondeados a 0.00%
+    const effectiveStakePct =
+      metrics.stakePct > 0 ? Math.max(0.25, metrics.stakePct) : 0.25;
 
     results.push({
       id: legs.map((l) => `${l.matchId}:${l.marketKey}`).join('|'),
@@ -378,7 +381,7 @@ export function optimizeParlays(matchEntries, profile) {
       growthRaw: metrics.growthRaw,
       objectiveScore: metrics.objectiveScore,
       varianceLevel: metrics.varianceLevel,
-      stakePct: metrics.stakePct
+      stakePct: Number(Math.min(profile.parlayMaxStakePct, effectiveStakePct).toFixed(2))
     });
   };
 
