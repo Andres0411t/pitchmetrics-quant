@@ -365,13 +365,27 @@ export function optimizeParlays(matchEntries, profile) {
     const combinedEv = jointProb * combinedOdd - 1;
     const combinedEvPct = combinedEv * 100;
 
-    // Guardar la mejor aproximación para diagnóstico si ninguna pasa todos los filtros
+    // Guardar la mejor aproximación (con sus patas y motivo exacto) si ninguna pasa todos los filtros
     if (!stats.bestNearMiss || combinedEvPct > stats.bestNearMiss.combinedEvPct) {
+      const missedRules = [];
+      if (jointProbPct < profile.parlayMinProbPct) {
+        missedRules.push(`Prob. ${jointProbPct.toFixed(1)}% < ${profile.parlayMinProbPct}%`);
+      }
+      if (combinedOdd < profile.parlayMinOdd) {
+        missedRules.push(`Cuota @${combinedOdd.toFixed(2)} < @${profile.parlayMinOdd.toFixed(2)}`);
+      } else if (combinedOdd > profile.parlayMaxOdd) {
+        missedRules.push(`Cuota @${combinedOdd.toFixed(2)} > @${profile.parlayMaxOdd.toFixed(2)}`);
+      }
+      if (combinedEvPct <= 0) {
+        missedRules.push(`EV combinado ${combinedEvPct.toFixed(2)}% ≤ 0%`);
+      }
       stats.bestNearMiss = {
+        legs: [...legs],
         legCount: legs.length,
         jointProbPct: Number(jointProbPct.toFixed(1)),
         combinedOdd: Number(combinedOdd.toFixed(2)),
-        combinedEvPct: Number(combinedEvPct.toFixed(2))
+        combinedEvPct: Number(combinedEvPct.toFixed(2)),
+        missedRules
       };
     }
 
