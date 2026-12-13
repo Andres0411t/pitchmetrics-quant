@@ -40,6 +40,14 @@ import {
   X,
   XCircle
 } from 'lucide-react';
+import {
+  RISK_PROFILES,
+  computeRiskMetrics,
+  classifyMarketByProfile,
+  allocateDailyBudget,
+  getMostProbableScenario
+} from './quant/portfolioOptimizer';
+import ParlayOptimizerTab from './components/ParlayOptimizerTab';
 
 // ============================================================================
 // CONSTANTES DE CONFIGURACIÓN, APIS DUALES (2026) Y CACHÉ
@@ -1071,11 +1079,37 @@ export default function App() {
   // Pasos del pipeline (1..6)
   const [activeStep, setActiveStep] = useState(1);
 
-  // Bankroll y Kelly
+  // Bankroll, Perfil de Riesgo y Kelly
   const [bankroll, setBankroll] = useState(1000000);
   const [currency, setCurrency] = useState('COP');
-  const [kellyFraction, setKellyFraction] = useState(0.25);
-  const [maxStakeCap, setMaxStakeCap] = useState(4.0);
+  const [riskProfileKey, setRiskProfileKey] = useState('balanced');
+  const [customProfileOverrides, setCustomProfileOverrides] = useState({});
+  const [showAdvancedProfile, setShowAdvancedProfile] = useState(false);
+  const [showLongshots, setShowLongshots] = useState(false);
+  const [kellyFraction, setKellyFraction] = useState(RISK_PROFILES.balanced.kellyFraction);
+  const [maxStakeCap, setMaxStakeCap] = useState(RISK_PROFILES.balanced.maxStakePct);
+
+  // Pool de partidos analizados para el Optimizador Combinatorio de Parlays
+  const [parlayPool, setParlayPool] = useState([]);
+  const [selectedParlayMatchIds, setSelectedParlayMatchIds] = useState([]);
+
+  const activeProfile = useMemo(() => {
+    const base = RISK_PROFILES[riskProfileKey] || RISK_PROFILES.balanced;
+    return {
+      ...base,
+      ...customProfileOverrides,
+      kellyFraction,
+      maxStakePct: maxStakeCap
+    };
+  }, [riskProfileKey, customProfileOverrides, kellyFraction, maxStakeCap]);
+
+  const handleSelectRiskProfile = useCallback((profileId) => {
+    const prof = RISK_PROFILES[profileId] || RISK_PROFILES.balanced;
+    setRiskProfileKey(prof.id);
+    setCustomProfileOverrides({});
+    setKellyFraction(prof.kellyFraction);
+    setMaxStakeCap(prof.maxStakePct);
+  }, []);
 
   // Formularios inline
   const [newAbsence, setNewAbsence] = useState({
@@ -2374,7 +2408,8 @@ export default function App() {
         ? Number((modelProb * 0.65 + m.fairMarket * 0.35).toFixed(1))
         : modelProb;
       const mlDelta = Number((mlProbPct - baseP).toFixed(1));
-      const calc = computeEVAndKelly(activeProb, m.odd, kellyFraction, maxStakeCap);
+      const calc = computeEVAndKelly(activeProb, m.odd, activeProfile.kellyFraction, activeProfile.maxStakePct);
+      const risk = computeRiskMetrics(activeProb, m.odd, activeProfile.kellyFraction, activeProfile.maxStakePct);
       const contraReason = contradicted.get(m.key) || null;
 
       let unverifiedBlockReason = null;
@@ -2386,26 +2421,7 @@ export default function App() {
         unverifiedBlockReason = `Bloqueado: cuota estimada (@${m.odd.toFixed(2)}). Ingresa o sincroniza una cuota real para evaluar +EV.`;
       }
 
-      let verdict = 'avoid';
-      let reason = '';
-      if (contraReason) {
-        verdict = 'avoid';
-        reason = `Trampa detectada (Paso 06): ${contraReason}`;
-      } else if (unverifiedBlockReason) {
-        verdict = 'avoid';
-        reason = unverifiedBlockReason;
-      } else if (calc.evPct >= 3.0) {
-        verdict = 'recommended';
-        reason = `+${calc.evPct}% EV sobre mercado limpio (${m.fairMarket}%).`;
-      } else if (calc.evPct >= 0) {
-        verdict = 'caution';
-        reason = `Valor marginal (+${calc.evPct}% EV). Esperar mejor cuota.`;
-      } else {
-        verdict = 'avoid';
-        reason = `Sin valor (${calc.evPct}% EV vs implícita ${calc.impliedPct}%).`;
-      }
-
-      return {
+      const enriched = {
         ...m,
         baseProb: baseP,
         mlProb: mlProbPct,
@@ -2418,11 +2434,36 @@ export default function App() {
         mlDelta,
         features,
         ...calc,
-        contraReason,
+        ...risk,
+        contraReason
+      };
+
+      const { verdict, reason } = classifyMarketByProfile(enriched, activeProfile);
+
+      return {
+        ...enriched,
         verdict,
         reason
       };
     });
+
+    // Ranking ajustado por riesgo (función objetivo G + Sharpe S)
+    const recommendedRaw = markets
+      .filter((m) => m.verdict === 'recommended')
+      .sort((a, b) => b.objectiveScore - a.objectiveScore);
+
+    // Asignación óptima de capital diario (Mochila / Budget Constraint)
+    const dailyBudget = allocateDailyBudget(
+      recommendedRaw,
+      activeProfile.maxDailyExposurePct,
+      activeProfile.maxStakePct
+    );
+
+    const longshots = markets
+      .filter((m) => m.verdict === 'longshot')
+      .sort((a, b) => b.objectiveScore - a.objectiveScore);
+
+    const mostProbable = getMostProbableScenario(markets);
 
     return {
       homePPG: homePPG.toFixed(2),
@@ -2443,11 +2484,44 @@ export default function App() {
       overdispCards: overdispCards.toFixed(2),
       cardLines,
       markets,
-      recommended: markets.filter((m) => m.verdict === 'recommended').sort((a, b) => b.evPct - a.evPct),
-      caution: markets.filter((m) => m.verdict === 'caution').sort((a, b) => b.evPct - a.evPct),
+      mostProbable,
+      dailyBudget,
+      recommended: dailyBudget.picks,
+      longshots,
+      caution: markets.filter((m) => m.verdict === 'caution').sort((a, b) => b.objectiveScore - a.objectiveScore),
       avoid: markets.filter((m) => m.verdict === 'avoid').sort((a, b) => a.evPct - b.evPct)
     };
-  }, [activeMatch, profileParams, mlModel, useHybridML, kellyFraction, maxStakeCap]);
+  }, [activeMatch, profileParams, mlModel, useHybridML, activeProfile]);
+
+  // Sincronizar cada partido analizado en el Pool del Optimizador de Combinadas
+  useEffect(() => {
+    const prov = activeMatch.dataProvenance || {};
+    const safeLocked = prov.statsStatus === 'api_fallback' && !prov.unlockOverride;
+    const entry = {
+      matchId: activeMatch.id,
+      matchLabel: `${activeMatch.homeTeam.name} vs ${activeMatch.awayTeam.name}`,
+      leagueName: activeMatch.leagueName,
+      date: activeMatch.date,
+      isSafeModeLocked: safeLocked,
+      markets: engine.markets
+    };
+
+    setParlayPool((prev) => {
+      const idx = prev.findIndex((p) => p.matchId === entry.matchId);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = entry;
+        return next;
+      }
+      return [entry, ...prev].slice(0, 16);
+    });
+
+    if (!safeLocked) {
+      setSelectedParlayMatchIds((prev) =>
+        prev.includes(entry.matchId) ? prev : [...prev, entry.matchId]
+      );
+    }
+  }, [activeMatch, engine.markets]);
 
   // ==========================================================================
   // BITÁCORA Y FORMATO MONETARIO
@@ -2458,7 +2532,8 @@ export default function App() {
   };
 
   const handleSaveToTracker = (market) => {
-    const stakeAmount = (bankroll * Math.max(0.5, market.stakePct)) / 100;
+    const finalStakePct = market.allocatedStakePct ?? market.stakePct;
+    const stakeAmount = (bankroll * Math.max(0.25, finalStakePct)) / 100;
     const entry = {
       id: `bet-${Date.now()}`,
       date: activeMatch.date,
@@ -2476,6 +2551,31 @@ export default function App() {
     };
     setBets((prev) => [entry, ...prev]);
     setSavedToast(`Registrado en Bitácora: ${market.label}`);
+    setTimeout(() => setSavedToast(''), 2500);
+  };
+
+  const handleSaveParlayToTracker = (parlay) => {
+    const stakeAmount = (bankroll * Math.max(0.25, parlay.stakePct)) / 100;
+    const legsSummary = parlay.legs
+      .map((l) => `${l.matchLabel}: ${l.marketLabel} (@${l.odd.toFixed(2)})`)
+      .join(' + ');
+    const entry = {
+      id: `parlay-${Date.now()}`,
+      date: parlay.legs[0]?.date || selectedDate,
+      match: `Combinada (${parlay.legCount} patas)`,
+      league: Array.from(new Set(parlay.legs.map((l) => l.leagueName))).join(' · '),
+      market: legsSummary,
+      odd: parlay.combinedOdd,
+      closingOdd: parlay.combinedOdd,
+      modelProb: parlay.jointProbPct,
+      evPct: parlay.combinedEvPct,
+      features: null,
+      stakeAmount: Number(stakeAmount.toFixed(2)),
+      currency,
+      status: 'pending'
+    };
+    setBets((prev) => [entry, ...prev]);
+    setSavedToast(`Combinada de ${parlay.legCount} patas guardada en Bitácora`);
     setTimeout(() => setSavedToast(''), 2500);
   };
 
@@ -2581,6 +2681,7 @@ export default function App() {
           <nav aria-label="Navegación principal" className="apple-desktop-nav apple-segmented shrink-0">
             {[
               { id: 'engine', label: 'Analizador', icon: Sliders },
+              { id: 'parlays', label: 'Combinadas', icon: Layers },
               { id: 'ml', label: 'ML & Backtesting', icon: Brain },
               { id: 'tracker', label: `Bitácora (${bets.length})`, icon: BookOpen }
             ].map((t) => {
@@ -2663,6 +2764,7 @@ export default function App() {
       <nav aria-label="Navegación móvil" className="apple-tabbar">
         {[
           { id: 'engine', label: 'Analizador', icon: Sliders },
+          { id: 'parlays', label: 'Combinadas', icon: Layers },
           { id: 'ml', label: 'ML', icon: Brain },
           { id: 'tracker', label: `Bitácora (${bets.length})`, icon: BookOpen }
         ].map((t) => {
@@ -3102,9 +3204,212 @@ export default function App() {
               </div>
             )}
 
+            {/* SELECTOR DE PERFIL DE RIESGO + RESTRICCIONES DURAS + PRESUPUESTO DIARIO */}
+            <section className="bg-[#111113] rounded-xl border border-[#27272A] p-4 space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <Target className="w-4 h-4 text-sky-400" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-100">
+                      Perfil de Riesgo y Optimización de Portafolio
+                    </h3>
+                  </div>
+                  <p className="text-[11px] font-mono text-zinc-400">
+                    Prob ≥ {activeProfile.minProbPct}% · Cuota @{activeProfile.minOdd.toFixed(2)}–@{activeProfile.maxOdd.toFixed(2)} · EV ≥ +{activeProfile.minEvPct}% · Tope Diario {activeProfile.maxDailyExposurePct}%
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="apple-segmented">
+                    {Object.values(RISK_PROFILES).map((prof) => (
+                      <button
+                        key={prof.id}
+                        type="button"
+                        aria-pressed={riskProfileKey === prof.id}
+                        onClick={() => handleSelectRiskProfile(prof.id)}
+                      >
+                        <span>{prof.name.split(' ')[0]}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvancedProfile((v) => !v)}
+                    className="apple-btn apple-btn-secondary !min-h-[32px] !px-2.5 !text-[11px]"
+                  >
+                    <Sliders className="w-3.5 h-3.5" />
+                    <span>Avanzado</span>
+                    {showAdvancedProfile ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                  </button>
+                </div>
+              </div>
+
+              {showAdvancedProfile && (
+                <div className="pt-3 border-t border-[#27272A] grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">Prob. Mín (%)</label>
+                    <input
+                      type="number"
+                      min="5"
+                      max="90"
+                      step="1"
+                      value={activeProfile.minProbPct}
+                      onChange={(e) => setCustomProfileOverrides((p) => ({ ...p, minProbPct: Number(e.target.value) }))}
+                      className="w-full px-2 py-1 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">Cuota Mín</label>
+                    <input
+                      type="number"
+                      min="1.05"
+                      max="10"
+                      step="0.05"
+                      value={activeProfile.minOdd}
+                      onChange={(e) => setCustomProfileOverrides((p) => ({ ...p, minOdd: Number(e.target.value) }))}
+                      className="w-full px-2 py-1 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">Cuota Máx</label>
+                    <input
+                      type="number"
+                      min="1.20"
+                      max="25"
+                      step="0.10"
+                      value={activeProfile.maxOdd}
+                      onChange={(e) => setCustomProfileOverrides((p) => ({ ...p, maxOdd: Number(e.target.value) }))}
+                      className="w-full px-2 py-1 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">EV Mín (%)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="20"
+                      step="0.5"
+                      value={activeProfile.minEvPct}
+                      onChange={(e) => setCustomProfileOverrides((p) => ({ ...p, minEvPct: Number(e.target.value) }))}
+                      className="w-full px-2 py-1 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">Tope / Pick (%)</label>
+                    <input
+                      type="number"
+                      min="0.5"
+                      max="10"
+                      step="0.5"
+                      value={maxStakeCap}
+                      onChange={(e) => setMaxStakeCap(Number(e.target.value))}
+                      className="w-full px-2 py-1 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">Exposición Diaria (%)</label>
+                    <input
+                      type="number"
+                      min="2"
+                      max="50"
+                      step="1"
+                      value={activeProfile.maxDailyExposurePct}
+                      onChange={(e) => setCustomProfileOverrides((p) => ({ ...p, maxDailyExposurePct: Number(e.target.value) }))}
+                      className="w-full px-2 py-1 text-xs font-mono bg-[#09090B] border border-[#27272A] rounded text-white"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* BARRA DE ASIGNACIÓN ÓPTIMA DE CAPITAL DIARIO (MOCHILA) */}
+              <div className="pt-2.5 border-t border-[#27272A] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2">
+                  <Banknote className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="text-zinc-300">
+                    Exposición asignada del partido:{' '}
+                    <strong className="font-mono text-white">
+                      {isSafeModeLocked ? '0.00%' : `${engine.dailyBudget.allocatedTotalExposurePct}%`}
+                    </strong>{' '}
+                    / {activeProfile.maxDailyExposurePct}% máx. diario
+                    {!isSafeModeLocked && engine.dailyBudget.allocatedTotalExposurePct > 0 && (
+                      <span className="text-zinc-400 font-mono ml-1.5">
+                        ({formatMoney((bankroll * engine.dailyBudget.allocatedTotalExposurePct) / 100)})
+                      </span>
+                    )}
+                  </span>
+                </div>
+                {!isSafeModeLocked && engine.dailyBudget.wasScaled && (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-500/10 text-sky-400 border border-sky-500/30">
+                    Reescalado óptimo por crecimiento G ({engine.dailyBudget.rawTotalExposurePct}% → {engine.dailyBudget.allocatedTotalExposurePct}%)
+                  </span>
+                )}
+              </div>
+            </section>
+
+            {/* TARJETA DE CONTEXTO: ESCENARIO MÁS PROBABLE */}
+            {(engine.mostProbable.top1x2 || engine.mostProbable.topGoals) && (
+              <section className="bg-[#111113] rounded-xl border border-[#27272A] p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="flex items-center gap-2 shrink-0">
+                  <TrendingUp className="w-4 h-4 text-sky-400" />
+                  <div>
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-200 block">
+                      Escenario Más Probable
+                    </span>
+                    <span className="text-[10px] text-zinc-500">
+                      Predicción del modelo ≠ Valor (+EV)
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 flex-1">
+                  {[
+                    { title: '1X2 Más Probable', item: engine.mostProbable.top1x2 },
+                    { title: 'Línea de Goles 2.5', item: engine.mostProbable.topGoals }
+                  ].map(({ title, item }) =>
+                    item ? (
+                      <div
+                        key={item.key}
+                        className="px-3 py-2 rounded-lg bg-[#18181B] border border-[#27272A] flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="text-[10px] uppercase tracking-wider text-zinc-500 block">
+                            {title}
+                          </span>
+                          <span className="text-xs font-semibold text-white truncate block">
+                            {item.label}
+                          </span>
+                        </div>
+                        <div className="text-right font-mono shrink-0">
+                          <span className="text-xs font-semibold text-white block">
+                            {item.prob}% · @{item.odd.toFixed(2)}
+                          </span>
+                          <span
+                            className={`text-[10px] ${
+                              item.evPct >= activeProfile.minEvPct
+                                ? 'text-emerald-400'
+                                : item.evPct >= 0
+                                ? 'text-amber-400'
+                                : 'text-zinc-400'
+                            }`}
+                          >
+                            {item.evPct >= activeProfile.minEvPct
+                              ? `Con valor (+${item.evPct}% EV)`
+                              : item.evPct >= 0
+                              ? `Valor justo (+${item.evPct}%)`
+                              : `Casa paga caro (${item.evPct}% EV)`}
+                          </span>
+                        </div>
+                      </div>
+                    ) : null
+                  )}
+                </div>
+              </section>
+            )}
+
             {/* PANEL EJECUTIVO DE VEREDICTO */}
             <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {/* RECOMENDADO (+EV >= 3%) */}
+              {/* RECOMENDADO (RANKING POR SHARPE S Y CRECIMIENTO KELLY G) */}
               <div className="bg-[#111113] rounded-xl border border-[#27272A] p-4 flex flex-col gap-3">
                 <div className="flex items-center justify-between border-b border-[#27272A] pb-2.5">
                   <div className="flex items-center gap-1.5">
@@ -3114,7 +3419,7 @@ export default function App() {
                       <CheckCircle2 className="w-4 h-4 text-emerald-500" />
                     )}
                     <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-100">
-                      Recomendado (+EV ≥ 3%)
+                      Recomendado ({activeProfile.name.split(' ')[0]})
                     </h3>
                   </div>
                   <span
@@ -3205,25 +3510,26 @@ export default function App() {
                             @{m.odd.toFixed(2)}
                           </span>
                         </div>
-                        <div className="grid grid-cols-3 gap-1 text-[11px] font-mono tabular-nums pt-1 border-t border-emerald-500/15">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px] font-mono tabular-nums pt-1.5 border-t border-emerald-500/15">
                           <div>
                             <span className="block text-[10px] text-zinc-500">Modelo</span>
                             <span className="text-zinc-100">
                               {m.prob}%
-                              {useHybridML && m.mlDelta !== 0 && (
-                                <span className="text-[9px] text-zinc-400 ml-1">
-                                  ({m.mlDelta > 0 ? `+${m.mlDelta}` : m.mlDelta})
-                                </span>
-                              )}
                             </span>
                           </div>
                           <div>
-                            <span className="block text-[10px] text-zinc-500">EV / Fair</span>
-                            <span className="text-emerald-400">+{m.evPct}%</span>
+                            <span className="block text-[10px] text-zinc-500">EV / Sharpe</span>
+                            <span className="text-emerald-400">+{m.evPct}% · S {m.sharpe}</span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] text-zinc-500">Crec. G / Riesgo</span>
+                            <span className="text-sky-400">{m.growthRate}% · {m.varianceLevel}</span>
                           </div>
                           <div className="text-right">
                             <span className="block text-[10px] text-zinc-500">Stake</span>
-                            <span className="text-zinc-100">{m.stakePct}%</span>
+                            <span className="text-zinc-100">
+                              {m.allocatedStakePct ?? m.stakePct}%
+                            </span>
                           </div>
                         </div>
                         {m.evPct > 20 && (
@@ -3236,7 +3542,7 @@ export default function App() {
                         )}
                         <div className="flex items-center justify-between pt-1">
                           <span className="font-mono tabular-nums text-[11px] text-emerald-300">
-                            {formatMoney((bankroll * m.stakePct) / 100)}
+                            {formatMoney((bankroll * (m.allocatedStakePct ?? m.stakePct)) / 100)}
                           </span>
                           <button
                             onClick={() => handleSaveToTracker(m)}
@@ -3348,6 +3654,56 @@ export default function App() {
                 </div>
               </div>
             </section>
+
+            {/* SECCIÓN COLAPSABLE AISLADA: ALTO RIESGO / LONGSHOTS */}
+            {!isSafeModeLocked && engine.longshots.length > 0 && (
+              <section className="bg-[#111113] rounded-xl border border-[#27272A] overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowLongshots((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-[#18181B]/60 transition-colors"
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-400" />
+                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
+                      Alto Riesgo / Longshots aislados ({engine.longshots.length})
+                    </span>
+                    <span className="hidden sm:inline text-[11px] text-zinc-500">
+                      Picks con +EV fuera de las restricciones de probabilidad o cuota del perfil {activeProfile.name}
+                    </span>
+                  </div>
+                  {showLongshots ? (
+                    <ChevronUp className="w-4 h-4 text-zinc-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                  )}
+                </button>
+
+                {showLongshots && (
+                  <div className="p-4 pt-0 grid grid-cols-1 md:grid-cols-2 gap-3 border-t border-[#27272A]">
+                    {engine.longshots.map((m) => (
+                      <div
+                        key={m.key}
+                        className="mt-3 p-3 rounded-lg bg-[#18181B] border border-amber-500/25 space-y-2"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-semibold text-white block">{m.label}</span>
+                            <span className="text-[10px] font-mono text-amber-400">
+                              Prob {m.prob}% · +{m.evPct}% EV · Sharpe {m.sharpe} · σ={m.sigma}
+                            </span>
+                          </div>
+                          <span className="font-mono text-xs font-semibold text-amber-400 shrink-0">
+                            @{m.odd.toFixed(2)}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-zinc-400 leading-relaxed">{m.reason}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
 
             {/* PIPELINE DE LOS 6 PASOS */}
             <section className="bg-[#111113] rounded-xl border border-[#27272A] overflow-hidden">
@@ -4047,7 +4403,29 @@ export default function App() {
       )}
 
       {/* ====================================================================
-          TAB 2: MACHINE LEARNING EN NAVEGADOR & BACKTESTING
+          TAB 2: OPTIMIZADOR COMBINATORIO DE PARLAYS / COMBINADAS
+         ==================================================================== */}
+      {mainTab === 'parlays' && (
+        <ParlayOptimizerTab
+          matchPool={parlayPool}
+          selectedMatchIds={selectedParlayMatchIds}
+          onToggleMatchId={(id) =>
+            setSelectedParlayMatchIds((prev) =>
+              prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+            )
+          }
+          riskProfileKey={riskProfileKey}
+          activeProfile={activeProfile}
+          onSelectProfile={handleSelectRiskProfile}
+          bankroll={bankroll}
+          formatMoney={formatMoney}
+          onSaveParlayToTracker={handleSaveParlayToTracker}
+          onGoToAnalyzer={() => setMainTab('engine')}
+        />
+      )}
+
+      {/* ====================================================================
+          TAB 3: MACHINE LEARNING EN NAVEGADOR & BACKTESTING
          ==================================================================== */}
       {mainTab === 'ml' && (
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-6 space-y-6">
