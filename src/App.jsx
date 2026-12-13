@@ -42,6 +42,9 @@ import {
 } from 'lucide-react';
 import {
   RISK_PROFILES,
+  computeTimeDecayedStats,
+  extractBestLineShopping,
+  buildDerivedDixonColesMarkets,
   computeRiskMetrics,
   classifyMarketByProfile,
   allocateDailyBudget,
@@ -1092,6 +1095,8 @@ export default function App() {
   // Pool de partidos analizados para el Optimizador Combinatorio de Parlays
   const [parlayPool, setParlayPool] = useState([]);
   const [selectedParlayMatchIds, setSelectedParlayMatchIds] = useState([]);
+  const [scanState, setScanState] = useState({ running: false, done: 0, total: 0, message: '' });
+  const [settlingBets, setSettlingBets] = useState(false);
 
   const activeProfile = useMemo(() => {
     const base = RISK_PROFILES[riskProfileKey] || RISK_PROFILES.balanced;
@@ -1571,81 +1576,31 @@ export default function App() {
         let statsSourceNote = 'football-data.org';
         const errors = [];
 
-        // Helper para calcular splits reales (HOME/AWAY) filtrados por la MISMA competición, últimos 5 y descanso
-        const analyzeTeamMatches = (resObj, teamId, venue, leagueCode) => {
-          if (resObj.status !== 'fulfilled' || !Array.isArray(resObj.value?.data?.matches)) return null;
-          const allMatches = [...resObj.value.data.matches]
-            .filter((m) => m.score?.fullTime?.home != null && m.score?.fullTime?.away != null)
-            .sort((a, b) => new Date(b.utcDate) - new Date(a.utcDate));
-          if (allMatches.length === 0) return null;
-
-          // Filtrar primero solo partidos de la MISMA liga/competición (evita mezclar copas/amistosos)
-          const sameCompMatches = leagueCode
-            ? allMatches.filter((m) => m.competition?.code === leagueCode)
-            : allMatches;
-
-          const formPool = sameCompMatches.length >= 3 ? sameCompMatches : allMatches;
-          const last5 = formPool.slice(0, 5);
-          let l5gf = 0;
-          let l5ga = 0;
-          last5.forEach((m) => {
-            const isH = m.homeTeam?.id === teamId;
-            l5gf += isH ? m.score.fullTime.home : m.score.fullTime.away;
-            l5ga += isH ? m.score.fullTime.away : m.score.fullTime.home;
-          });
-
-          // Split específico de localía: primero misma competición, fallback a general si < 2 PJ
-          const sameCompVenue = sameCompMatches.filter((m) =>
-            venue === 'HOME' ? m.homeTeam?.id === teamId : m.awayTeam?.id === teamId
-          );
-          const usedSameComp = sameCompVenue.length >= 2;
-          const venueMatches = usedSameComp
-            ? sameCompVenue
-            : allMatches.filter((m) =>
-                venue === 'HOME' ? m.homeTeam?.id === teamId : m.awayTeam?.id === teamId
-              );
-
-          let vPG = 0;
-          let vPE = 0;
-          let vPP = 0;
-          let vGF = 0;
-          let vGA = 0;
-          venueMatches.forEach((m) => {
-            const isH = m.homeTeam?.id === teamId;
-            const gf = isH ? m.score.fullTime.home : m.score.fullTime.away;
-            const ga = isH ? m.score.fullTime.away : m.score.fullTime.home;
-            vGF += gf;
-            vGA += ga;
-            if (gf > ga) vPG += 1;
-            else if (gf === ga) vPE += 1;
-            else vPP += 1;
-          });
-
-          // Días de descanso desde el último partido oficial (cualquier competición)
-          let restDays = null;
-          const lastDt = new Date(allMatches[0].utcDate);
-          const matchDt = new Date(`${fixture.date}T12:00:00Z`);
-          if (!Number.isNaN(lastDt.getTime()) && !Number.isNaN(matchDt.getTime())) {
-            const diff = Math.round((matchDt - lastDt) / (1000 * 60 * 60 * 24));
-            if (diff >= 1 && diff <= 21) restDays = diff;
-          }
-
-          return {
-            last5GF: Number((l5gf / last5.length).toFixed(2)),
-            last5GA: Number((l5ga / last5.length).toFixed(2)),
-            venuePJ: venueMatches.length,
-            venuePG: vPG,
-            venuePE: vPE,
-            venuePP: vPP,
-            venueGF: venueMatches.length ? Number((vGF / venueMatches.length).toFixed(2)) : null,
-            venueGA: venueMatches.length ? Number((vGA / venueMatches.length).toFixed(2)) : null,
-            usedSameComp,
-            restDays
-          };
-        };
-
-        const hHistory = analyzeTeamMatches(homeRecRes, fixture.homeTeam.id, 'HOME', compCode);
-        const aHistory = analyzeTeamMatches(awayRecRes, fixture.awayTeam.id, 'AWAY', compCode);
+        // Decaimiento exponencial temporal Dixon-Coles phi(t)=exp(-xi*t) + Shrinkage Bayesiano
+        const hHistory =
+          homeRecRes.status === 'fulfilled'
+            ? computeTimeDecayedStats(
+                homeRecRes.value?.data?.matches,
+                fixture.homeTeam.id,
+                'HOME',
+                compCode,
+                fixture.date,
+                1.45,
+                1.15
+              )
+            : null;
+        const aHistory =
+          awayRecRes.status === 'fulfilled'
+            ? computeTimeDecayedStats(
+                awayRecRes.value?.data?.matches,
+                fixture.awayTeam.id,
+                'AWAY',
+                compCode,
+                fixture.date,
+                1.15,
+                1.45
+              )
+            : null;
 
         let hTot = null;
         let aTot = null;
@@ -1789,7 +1744,7 @@ export default function App() {
           baseMatch.dataProvenance.statsError = errors.join(' • ') || 'No se encontraron estadísticas reales.';
         }
 
-        // Cuotas reales desde The Odds API / PropLine
+        // Cuotas reales + Line Shopping multi-casa desde The Odds API / PropLine
         if (oddsRes.status === 'fulfilled' && Array.isArray(oddsRes.value?.data)) {
           const events = oddsRes.value.data;
           const matchedEvent = events.find(
@@ -1800,98 +1755,35 @@ export default function App() {
                 fuzzyTeamMatch(ev.away_team, fixture.awayTeam.fullName))
           );
 
-          if (matchedEvent && Array.isArray(matchedEvent.bookmakers) && matchedEvent.bookmakers.length > 0) {
-            const pref = apiConfig.preferredBookmaker;
-            let chosenBookie = null;
-            let sourceName = '';
+          const shopping = extractBestLineShopping(
+            matchedEvent,
+            apiConfig.preferredBookmaker,
+            fuzzyTeamMatch
+          );
 
-            if (pref === 'average') {
-              sourceName = 'Promedio Mercado';
-              const hArr = [], dArr = [], aArr = [], o25Arr = [], u25Arr = [], bttsYArr = [], bttsNArr = [];
-              matchedEvent.bookmakers.forEach((bk) => {
-                const h2h = bk.markets?.find((m) => m.key === 'h2h');
-                if (h2h?.outcomes) {
-                  const ho = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.home_team));
-                  const ao = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.away_team));
-                  const dr = h2h.outcomes.find((o) => o.name.toLowerCase() === 'draw');
-                  if (ho?.price) hArr.push(ho.price);
-                  if (dr?.price) dArr.push(dr.price);
-                  if (ao?.price) aArr.push(ao.price);
-                }
-                const tot = bk.markets?.find((m) => m.key === 'totals');
-                if (tot?.outcomes) {
-                  const ov = tot.outcomes.find((o) => o.name === 'Over' && Number(o.point) === 2.5);
-                  const un = tot.outcomes.find((o) => o.name === 'Under' && Number(o.point) === 2.5);
-                  if (ov?.price) o25Arr.push(ov.price);
-                  if (un?.price) u25Arr.push(un.price);
-                }
-                const bttsM = bk.markets?.find((m) => m.key === 'btts');
-                if (bttsM?.outcomes) {
-                  const by = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'yes');
-                  const bn = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'no');
-                  if (by?.price) bttsYArr.push(by.price);
-                  if (bn?.price) bttsNArr.push(bn.price);
-                }
-              });
-              const avg = (arr) => (arr.length ? Number((arr.reduce((x, y) => x + y, 0) / arr.length).toFixed(2)) : null);
-              if (avg(hArr) && avg(dArr) && avg(aArr)) {
-                baseMatch.odds.homeWin = avg(hArr);
-                baseMatch.odds.draw = avg(dArr);
-                baseMatch.odds.awayWin = avg(aArr);
-                baseMatch.dataProvenance.oddsSources.h2h = true;
-              }
-              if (avg(o25Arr) && avg(u25Arr)) {
-                baseMatch.odds.over25 = avg(o25Arr);
-                baseMatch.odds.under25 = avg(u25Arr);
-                baseMatch.dataProvenance.oddsSources.totals = true;
-              }
-              if (avg(bttsYArr) && avg(bttsNArr)) {
-                baseMatch.odds.bttsYes = avg(bttsYArr);
-                baseMatch.odds.bttsNo = avg(bttsNArr);
-                baseMatch.dataProvenance.oddsSources.btts = true;
-              }
-            } else {
-              chosenBookie =
-                matchedEvent.bookmakers.find((b) => b.key.toLowerCase().includes(pref)) ||
-                matchedEvent.bookmakers[0];
-              sourceName = chosenBookie.title || chosenBookie.key;
-              const h2h = chosenBookie.markets?.find((m) => m.key === 'h2h');
-              if (h2h?.outcomes) {
-                const ho = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.home_team));
-                const ao = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.away_team));
-                const dr = h2h.outcomes.find((o) => o.name.toLowerCase() === 'draw');
-                if (ho?.price && dr?.price && ao?.price) {
-                  baseMatch.odds.homeWin = Number(ho.price);
-                  baseMatch.odds.draw = Number(dr.price);
-                  baseMatch.odds.awayWin = Number(ao.price);
-                  baseMatch.dataProvenance.oddsSources.h2h = true;
-                }
-              }
-              const tot = chosenBookie.markets?.find((m) => m.key === 'totals');
-              if (tot?.outcomes) {
-                const ov = tot.outcomes.find((o) => o.name === 'Over' && Number(o.point) === 2.5);
-                const un = tot.outcomes.find((o) => o.name === 'Under' && Number(o.point) === 2.5);
-                if (ov?.price && un?.price) {
-                  baseMatch.odds.over25 = Number(ov.price);
-                  baseMatch.odds.under25 = Number(un.price);
-                  baseMatch.dataProvenance.oddsSources.totals = true;
-                }
-              }
-              const bttsM = chosenBookie.markets?.find((m) => m.key === 'btts');
-              if (bttsM?.outcomes) {
-                const by = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'yes');
-                const bn = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'no');
-                if (by?.price && bn?.price) {
-                  baseMatch.odds.bttsYes = Number(by.price);
-                  baseMatch.odds.bttsNo = Number(bn.price);
-                  baseMatch.dataProvenance.oddsSources.btts = true;
-                }
-              }
+          if (shopping) {
+            const { chosenOdds, bestLines, sourceName, bookmakersCount } = shopping;
+            if (chosenOdds.homeWin && chosenOdds.draw && chosenOdds.awayWin) {
+              baseMatch.odds.homeWin = chosenOdds.homeWin;
+              baseMatch.odds.draw = chosenOdds.draw;
+              baseMatch.odds.awayWin = chosenOdds.awayWin;
+              baseMatch.dataProvenance.oddsSources.h2h = true;
             }
-
+            if (chosenOdds.over25 && chosenOdds.under25) {
+              baseMatch.odds.over25 = chosenOdds.over25;
+              baseMatch.odds.under25 = chosenOdds.under25;
+              baseMatch.dataProvenance.oddsSources.totals = true;
+            }
+            if (chosenOdds.bttsYes && chosenOdds.bttsNo) {
+              baseMatch.odds.bttsYes = chosenOdds.bttsYes;
+              baseMatch.odds.bttsNo = chosenOdds.bttsNo;
+              baseMatch.dataProvenance.oddsSources.btts = true;
+            }
+            baseMatch.dataProvenance.bestLines = bestLines;
+            baseMatch.dataProvenance.bookmakersCount = bookmakersCount;
             const providerPrefix = apiConfig.oddsProvider === 'propline' ? 'PropLine' : 'The Odds API';
             baseMatch.dataProvenance.oddsStatus = 'api_real';
-            baseMatch.dataProvenance.oddsLabel = `${providerPrefix} • ${sourceName}`;
+            baseMatch.dataProvenance.oddsLabel = `${providerPrefix} • ${sourceName} (${bookmakersCount} casas)`;
           }
         }
       } else {
@@ -2421,6 +2313,7 @@ export default function App() {
         unverifiedBlockReason = `Bloqueado: cuota estimada (@${m.odd.toFixed(2)}). Ingresa o sincroniza una cuota real para evaluar +EV.`;
       }
 
+      const bestLineInfo = prov.bestLines?.[m.key] || null;
       const enriched = {
         ...m,
         baseProb: baseP,
@@ -2431,6 +2324,9 @@ export default function App() {
         hasRealStats,
         isMarketAnchored,
         unverifiedBlockReason,
+        bestBookie: bestLineInfo?.bookie || null,
+        bestOdd: bestLineInfo?.odd || null,
+        extraEvPct: bestLineInfo?.extraEvPct || 0,
         mlDelta,
         features,
         ...calc,
@@ -2444,6 +2340,48 @@ export default function App() {
         ...enriched,
         verdict,
         reason
+      };
+    });
+
+    // Mercados derivados exactos desde matriz Dixon-Coles (1X, X2, DNB, O/U 1.5, O/U 3.5)
+    const rawDerived = buildDerivedDixonColesMarkets(
+      matrix,
+      activeMatch,
+      odds,
+      dv1X2,
+      dvOU25,
+      oddsSources,
+      prov.bestLines || {}
+    );
+    const derivedMarkets = rawDerived.map((dm) => {
+      const baseP = Number(dm.baseProb.toFixed(1));
+      const { mlProbPct, features } = applyML(baseP, dm.fairMarket, dm.sign);
+      const modelProb = useHybridML ? mlProbPct : baseP;
+      const hasRealOdds = Boolean(dm.hasRealOddsOverride);
+      const isMarketAnchored = hasRealOdds && dm.fairMarket > 0 && dm.fairMarket < 100;
+      const activeProb = isMarketAnchored
+        ? Number((modelProb * 0.65 + dm.fairMarket * 0.35).toFixed(1))
+        : modelProb;
+      const calc = computeEVAndKelly(activeProb, dm.odd, activeProfile.kellyFraction, activeProfile.maxStakePct);
+      const risk = computeRiskMetrics(activeProb, dm.odd, activeProfile.kellyFraction, activeProfile.maxStakePct);
+      const bestLineInfo = prov.bestLines?.[dm.key] || null;
+      return {
+        ...dm,
+        baseProb: baseP,
+        mlProb: mlProbPct,
+        modelProb,
+        prob: activeProb,
+        hasRealOdds,
+        hasRealStats: true,
+        isMarketAnchored,
+        unverifiedBlockReason: hasRealOdds ? null : 'Sin cuota real base.',
+        contraReason: null,
+        bestBookie: bestLineInfo?.bookie || null,
+        bestOdd: bestLineInfo?.odd || null,
+        extraEvPct: bestLineInfo?.extraEvPct || 0,
+        features,
+        ...calc,
+        ...risk
       };
     });
 
@@ -2484,6 +2422,7 @@ export default function App() {
       overdispCards: overdispCards.toFixed(2),
       cardLines,
       markets,
+      derivedMarkets,
       mostProbable,
       dailyBudget,
       recommended: dailyBudget.picks,
@@ -2493,7 +2432,7 @@ export default function App() {
     };
   }, [activeMatch, profileParams, mlModel, useHybridML, activeProfile]);
 
-  // Sincronizar cada partido analizado en el Pool del Optimizador de Combinadas
+  // Sincronizar cada partido analizado (con mercados principales + derivados DC) en el Pool de Combinadas
   useEffect(() => {
     const prov = activeMatch.dataProvenance || {};
     const safeLocked = prov.statsStatus === 'api_fallback' && !prov.unlockOverride;
@@ -2503,7 +2442,8 @@ export default function App() {
       leagueName: activeMatch.leagueName,
       date: activeMatch.date,
       isSafeModeLocked: safeLocked,
-      markets: engine.markets
+      markets: engine.markets,
+      derivedMarkets: engine.derivedMarkets
     };
 
     setParlayPool((prev) => {
@@ -2521,7 +2461,173 @@ export default function App() {
         prev.includes(entry.matchId) ? prev : [...prev, entry.matchId]
       );
     }
-  }, [activeMatch, engine.markets]);
+  }, [activeMatch, engine.markets, engine.derivedMarkets]);
+
+  // Exposición actual por partido y tickets pendientes para Monte Carlo / Anti-concentración
+  const existingMatchExposureMap = useMemo(() => {
+    const map = {};
+    bets
+      .filter((b) => b.status === 'pending' && bankroll > 0)
+      .forEach((b) => {
+        const pct = (Number(b.stakeAmount || 0) / bankroll) * 100;
+        map[b.match] = (map[b.match] || 0) + pct;
+      });
+    return map;
+  }, [bets, bankroll]);
+
+  const pendingTicketsForMonteCarlo = useMemo(
+    () =>
+      bets
+        .filter((b) => b.status === 'pending' && bankroll > 0)
+        .map((b) => ({
+          probPct: Number(b.modelProb || 50),
+          odd: Number(b.odd || 1.9),
+          stakePct: Number(((Number(b.stakeAmount || 0) / bankroll) * 100).toFixed(2))
+        })),
+    [bets, bankroll]
+  );
+
+  // Escáner Automático de Jornada: analiza en lote los partidos cargados y llena el Pool de Combinadas
+  const handleScanMatchday = async () => {
+    if (scanState.running) return;
+    const targets = filteredFixtures.slice(0, 8);
+    if (targets.length === 0) return;
+
+    setScanState({
+      running: true,
+      done: 0,
+      total: targets.length,
+      message: `Iniciando escaneo de ${targets.length} partidos (usando caché del servidor)...`
+    });
+
+    for (let i = 0; i < targets.length; i++) {
+      const fix = targets[i];
+      setScanState({
+        running: true,
+        done: i,
+        total: targets.length,
+        message: `Analizando ${fix.homeTeam.name} vs ${fix.awayTeam.name} (${i + 1}/${targets.length})...`
+      });
+      await handleSelectFixture(fix);
+      if (!fix.isDemo && i < targets.length - 1) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+
+    setScanState({
+      running: false,
+      done: targets.length,
+      total: targets.length,
+      message: `Jornada escaneada: ${targets.length} partidos sincronizados en el Pool de Combinadas.`
+    });
+  };
+
+  // Liquidación automática de apuestas pendientes consultando resultados reales en football-data.org
+  const handleAutoSettleBets = async () => {
+    const pending = bets.filter((b) => b.status === 'pending');
+    if (pending.length === 0) {
+      setSavedToast('No hay apuestas pendientes por liquidar.');
+      setTimeout(() => setSavedToast(''), 2500);
+      return;
+    }
+    if (!isDualLive) {
+      setSavedToast('Conecta football-data.org en Ajustes API para liquidación automática.');
+      setTimeout(() => setSavedToast(''), 3000);
+      return;
+    }
+
+    setSettlingBets(true);
+    try {
+      const uniqueDates = Array.from(new Set(pending.map((b) => b.date).filter(Boolean))).slice(0, 5);
+      const finishedMatches = [];
+      for (const dt of uniqueDates) {
+        try {
+          const nextDt = addDaysToIsoDate(dt, 1);
+          const { data } = await fetchFootballData(
+            `/matches?dateFrom=${dt}&dateTo=${nextDt}`,
+            `fd_settle_${dt}`
+          );
+          (data?.matches || [])
+            .filter((m) => m.status === 'FINISHED' && m.score?.fullTime?.home != null)
+            .forEach((m) => finishedMatches.push(m));
+        } catch {
+          // continuar con otras fechas
+        }
+      }
+
+      const evalLegResult = (matchLabel, marketLabel) => {
+        const parts = String(matchLabel || '').split(' vs ');
+        if (parts.length !== 2) return null;
+        const found = finishedMatches.find(
+          (m) =>
+            (fuzzyTeamMatch(m.homeTeam?.name, parts[0]) || fuzzyTeamMatch(m.homeTeam?.shortName, parts[0])) &&
+            (fuzzyTeamMatch(m.awayTeam?.name, parts[1]) || fuzzyTeamMatch(m.awayTeam?.shortName, parts[1]))
+        );
+        if (!found) return null;
+        const hg = Number(found.score.fullTime.home);
+        const ag = Number(found.score.fullTime.away);
+        const tot = hg + ag;
+        const ml = String(marketLabel || '').toLowerCase();
+
+        if (ml.includes('(1x)')) return hg >= ag ? 'won' : 'lost';
+        if (ml.includes('(x2)')) return ag >= hg ? 'won' : 'lost';
+        if (ml.includes('(dnb)')) {
+          if (hg === ag) return null; // push
+          return ml.includes(parts[0].toLowerCase()) ? (hg > ag ? 'won' : 'lost') : (ag > hg ? 'won' : 'lost');
+        }
+        if (ml.includes('(1)')) return hg > ag ? 'won' : 'lost';
+        if (ml.includes('empate (x)')) return hg === ag ? 'won' : 'lost';
+        if (ml.includes('(2)')) return ag > hg ? 'won' : 'lost';
+        if (ml.includes('más de 2.5')) return tot >= 3 ? 'won' : 'lost';
+        if (ml.includes('menos de 2.5')) return tot <= 2 ? 'won' : 'lost';
+        if (ml.includes('más de 1.5')) return tot >= 2 ? 'won' : 'lost';
+        if (ml.includes('menos de 1.5')) return tot <= 1 ? 'won' : 'lost';
+        if (ml.includes('más de 3.5')) return tot >= 4 ? 'won' : 'lost';
+        if (ml.includes('menos de 3.5')) return tot <= 3 ? 'won' : 'lost';
+        if (ml.includes('ambos marcan (sí)')) return hg >= 1 && ag >= 1 ? 'won' : 'lost';
+        if (ml.includes('ambos marcan (no)')) return hg === 0 || ag === 0 ? 'won' : 'lost';
+        return null;
+      };
+
+      let settledCount = 0;
+      setBets((prev) =>
+        prev.map((b) => {
+          if (b.status !== 'pending') return b;
+          if (String(b.match).startsWith('Combinada')) {
+            const rawLegs = String(b.market || '').split(' + ');
+            const outcomes = rawLegs.map((seg) => {
+              const [mLabel, mkt] = seg.split(': ');
+              return evalLegResult(mLabel, mkt);
+            });
+            if (outcomes.includes('lost')) {
+              settledCount += 1;
+              return { ...b, status: 'lost' };
+            }
+            if (outcomes.length > 0 && outcomes.every((o) => o === 'won')) {
+              settledCount += 1;
+              return { ...b, status: 'won' };
+            }
+            return b;
+          }
+          const res = evalLegResult(b.match, b.market);
+          if (res) {
+            settledCount += 1;
+            return { ...b, status: res };
+          }
+          return b;
+        })
+      );
+
+      setSavedToast(
+        settledCount > 0
+          ? `Liquidación completada: ${settledCount} apuesta(s) cerradas automáticamente.`
+          : 'No se encontraron partidos finalizados nuevos para liquidar.'
+      );
+      setTimeout(() => setSavedToast(''), 3500);
+    } finally {
+      setSettlingBets(false);
+    }
+  };
 
   // ==========================================================================
   // BITÁCORA Y FORMATO MONETARIO
@@ -3504,6 +3610,12 @@ export default function App() {
                                   Anclada 65/35
                                 </span>
                               )}
+                              {m.bestBookie && m.bestOdd && (
+                                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border bg-emerald-500/10 text-emerald-400 border-emerald-500/30">
+                                  Mejor: {m.bestBookie} @{m.bestOdd.toFixed(2)}
+                                  {m.extraEvPct > 0 ? ` (+${m.extraEvPct}%)` : ''}
+                                </span>
+                              )}
                             </div>
                           </div>
                           <span className="font-mono tabular-nums text-xs font-semibold text-emerald-400 shrink-0">
@@ -4421,6 +4533,11 @@ export default function App() {
           formatMoney={formatMoney}
           onSaveParlayToTracker={handleSaveParlayToTracker}
           onGoToAnalyzer={() => setMainTab('engine')}
+          onScanMatchday={handleScanMatchday}
+          scanState={scanState}
+          fixturesCount={filteredFixtures.length}
+          existingMatchExposureMap={existingMatchExposureMap}
+          pendingTicketsForMonteCarlo={pendingTicketsForMonteCarlo}
         />
       )}
 
@@ -4610,6 +4727,24 @@ export default function App() {
          ==================================================================== */}
       {mainTab === 'tracker' && (
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-6 space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#111113] p-4 rounded-xl border border-[#27272A]">
+            <div>
+              <h2 className="text-sm font-semibold text-white">Bitácora Viva y Liquidación Automática</h2>
+              <p className="text-xs text-zinc-400">
+                Liquida apuestas simples y combinadas pendientes con resultados reales de football-data.org para actualizar ROI, CLV y Online Learning ML.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleAutoSettleBets}
+              disabled={settlingBets}
+              className="apple-btn apple-btn-prominent !min-h-[34px] !px-3.5 !text-xs shrink-0"
+            >
+              {settlingBets ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              <span>{settlingBets ? 'Liquidando...' : 'Liquidar Resultados (API)'}</span>
+            </button>
+          </div>
+
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <div className="bg-[#111113] rounded-xl border border-[#27272A] p-4">
               <span className="text-[11px] text-zinc-400">Profit / Pérdida Neta</span>

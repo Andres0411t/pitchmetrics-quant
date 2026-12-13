@@ -1,6 +1,6 @@
 // ============================================================================
-// MOTOR DE OPTIMIZACIÓN DE PORTAFOLIO Y GESTIÓN DE RIESGO
-// Investigación de Operaciones · Media-Varianza (Sharpe) · Crecimiento Kelly
+// MOTOR DE OPTIMIZACIÓN DE PORTAFOLIO, LINE SHOPPING Y MONTE CARLO
+// Investigación de Operaciones · Dixon-Coles Decay · Media-Varianza · Kelly
 // ============================================================================
 
 export const RISK_PROFILES = {
@@ -15,6 +15,7 @@ export const RISK_PROFILES = {
     kellyFraction: 0.125, // 1/8
     maxStakePct: 3.0,
     maxDailyExposurePct: 12.0,
+    maxMatchExposurePct: 4.0,
     parlayMinLegs: 2,
     parlayMaxLegs: 2,
     parlayMinOdd: 1.80,
@@ -34,6 +35,7 @@ export const RISK_PROFILES = {
     kellyFraction: 0.25, // 1/4
     maxStakePct: 4.0,
     maxDailyExposurePct: 18.0,
+    maxMatchExposurePct: 6.0,
     parlayMinLegs: 2,
     parlayMaxLegs: 3,
     parlayMinOdd: 2.50,
@@ -53,6 +55,7 @@ export const RISK_PROFILES = {
     kellyFraction: 1 / 3, // 1/3
     maxStakePct: 5.0,
     maxDailyExposurePct: 25.0,
+    maxMatchExposurePct: 8.0,
     parlayMinLegs: 3,
     parlayMaxLegs: 4,
     parlayMinOdd: 4.50,
@@ -64,6 +67,404 @@ export const RISK_PROFILES = {
 };
 
 /**
+ * Decaimiento exponencial temporal de Dixon-Coles phi(t) = exp(-xi * dias)
+ * combinado con Shrinkage Bayesiano hacia la media de la liga (priorWeight = 3 PJ).
+ */
+export function computeTimeDecayedStats(
+  matches,
+  teamId,
+  venue,
+  leagueCode,
+  refDateIso,
+  leagueAvgGF = 1.35,
+  leagueAvgGA = 1.35,
+  xi = 0.0065,
+  priorWeight = 3.0
+) {
+  if (!Array.isArray(matches) || matches.length === 0) return null;
+
+  const finished = matches
+    .filter((m) => m.score?.fullTime?.home != null && m.score?.fullTime?.away != null)
+    .sort((a, b) => new Date(b.utcDate) - new Date(a.utcDate));
+
+  if (finished.length === 0) return null;
+
+  const refDt = new Date(`${refDateIso || new Date().toISOString().slice(0, 10)}T12:00:00Z`);
+  const sameComp = leagueCode
+    ? finished.filter((m) => m.competition?.code === leagueCode)
+    : finished;
+
+  const formPool = sameComp.length >= 3 ? sameComp : finished;
+  const last5 = formPool.slice(0, 5);
+  let l5gf = 0;
+  let l5ga = 0;
+  last5.forEach((m) => {
+    const isH = m.homeTeam?.id === teamId;
+    l5gf += isH ? m.score.fullTime.home : m.score.fullTime.away;
+    l5ga += isH ? m.score.fullTime.away : m.score.fullTime.home;
+  });
+
+  const sameCompVenue = sameComp.filter((m) =>
+    venue === 'HOME' ? m.homeTeam?.id === teamId : m.awayTeam?.id === teamId
+  );
+  const usedSameComp = sameCompVenue.length >= 2;
+  const venueMatches = usedSameComp
+    ? sameCompVenue
+    : finished.filter((m) =>
+        venue === 'HOME' ? m.homeTeam?.id === teamId : m.awayTeam?.id === teamId
+      );
+
+  let vPG = 0;
+  let vPE = 0;
+  let vPP = 0;
+  let wSum = 0;
+  let wGF = 0;
+  let wGA = 0;
+
+  venueMatches.forEach((m) => {
+    const isH = m.homeTeam?.id === teamId;
+    const gf = isH ? m.score.fullTime.home : m.score.fullTime.away;
+    const ga = isH ? m.score.fullTime.away : m.score.fullTime.home;
+    if (gf > ga) vPG += 1;
+    else if (gf === ga) vPE += 1;
+    else vPP += 1;
+
+    const dt = new Date(m.utcDate);
+    const ageDays = Number.isNaN(dt.getTime())
+      ? 14
+      : Math.max(0, (refDt - dt) / (1000 * 60 * 60 * 24));
+    const weight = Math.exp(-xi * ageDays);
+    wSum += weight;
+    wGF += weight * gf;
+    wGA += weight * ga;
+  });
+
+  // Shrinkage Bayesiano: suaviza hacia la media de la liga cuando hay pocos partidos
+  const decayedShrinkGF =
+    wSum > 0 ? (wGF + priorWeight * leagueAvgGF) / (wSum + priorWeight) : null;
+  const decayedShrinkGA =
+    wSum > 0 ? (wGA + priorWeight * leagueAvgGA) / (wSum + priorWeight) : null;
+
+  let restDays = null;
+  const lastDt = new Date(finished[0].utcDate);
+  if (!Number.isNaN(lastDt.getTime()) && !Number.isNaN(refDt.getTime())) {
+    const diff = Math.round((refDt - lastDt) / (1000 * 60 * 60 * 24));
+    if (diff >= 1 && diff <= 21) restDays = diff;
+  }
+
+  return {
+    last5GF: Number((l5gf / last5.length).toFixed(2)),
+    last5GA: Number((l5ga / last5.length).toFixed(2)),
+    venuePJ: venueMatches.length,
+    venuePG: vPG,
+    venuePE: vPE,
+    venuePP: vPP,
+    venueGF: decayedShrinkGF != null ? Number(decayedShrinkGF.toFixed(2)) : null,
+    venueGA: decayedShrinkGA != null ? Number(decayedShrinkGA.toFixed(2)) : null,
+    usedSameComp,
+    restDays
+  };
+}
+
+/**
+ * Line Shopping multi-casa sobre The Odds API:
+ * Escanea todas las casas disponibles y extrae tanto la cuota preferida/promedio
+ * como la MEJOR cuota del mercado (bookmaker + extra EV%).
+ */
+export function extractBestLineShopping(matchedEvent, preferredBookmaker, fuzzyTeamMatch) {
+  if (!matchedEvent || !Array.isArray(matchedEvent.bookmakers) || matchedEvent.bookmakers.length === 0) {
+    return null;
+  }
+
+  const best = {};
+  const recordBest = (key, price, bookieName) => {
+    const p = Number(price);
+    if (!p || p <= 1.01) return;
+    if (!best[key] || p > best[key].odd) {
+      best[key] = { odd: Number(p.toFixed(2)), bookie: bookieName };
+    }
+  };
+
+  const buckets = {
+    homeWin: [],
+    draw: [],
+    awayWin: [],
+    over25: [],
+    under25: [],
+    over15: [],
+    under15: [],
+    over35: [],
+    under35: [],
+    bttsYes: [],
+    bttsNo: []
+  };
+
+  matchedEvent.bookmakers.forEach((bk) => {
+    const bName = bk.title || bk.key;
+
+    const h2h = bk.markets?.find((m) => m.key === 'h2h');
+    if (h2h?.outcomes) {
+      const ho = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.home_team));
+      const ao = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.away_team));
+      const dr = h2h.outcomes.find((o) => o.name.toLowerCase() === 'draw');
+      if (ho?.price) { buckets.homeWin.push(ho.price); recordBest('homeWin', ho.price, bName); }
+      if (dr?.price) { buckets.draw.push(dr.price); recordBest('draw', dr.price, bName); }
+      if (ao?.price) { buckets.awayWin.push(ao.price); recordBest('awayWin', ao.price, bName); }
+    }
+
+    const tot = bk.markets?.find((m) => m.key === 'totals');
+    if (tot?.outcomes) {
+      tot.outcomes.forEach((o) => {
+        const pt = Number(o.point);
+        if (o.name === 'Over' && pt === 2.5) { buckets.over25.push(o.price); recordBest('over25', o.price, bName); }
+        if (o.name === 'Under' && pt === 2.5) { buckets.under25.push(o.price); recordBest('under25', o.price, bName); }
+        if (o.name === 'Over' && pt === 1.5) { buckets.over15.push(o.price); recordBest('over15', o.price, bName); }
+        if (o.name === 'Under' && pt === 1.5) { buckets.under15.push(o.price); recordBest('under15', o.price, bName); }
+        if (o.name === 'Over' && pt === 3.5) { buckets.over35.push(o.price); recordBest('over35', o.price, bName); }
+        if (o.name === 'Under' && pt === 3.5) { buckets.under35.push(o.price); recordBest('under35', o.price, bName); }
+      });
+    }
+
+    const bttsM = bk.markets?.find((m) => m.key === 'btts');
+    if (bttsM?.outcomes) {
+      const by = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'yes');
+      const bn = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'no');
+      if (by?.price) { buckets.bttsYes.push(by.price); recordBest('bttsYes', by.price, bName); }
+      if (bn?.price) { buckets.bttsNo.push(bn.price); recordBest('bttsNo', bn.price, bName); }
+    }
+  });
+
+  const avg = (arr) => (arr.length ? Number((arr.reduce((x, y) => x + y, 0) / arr.length).toFixed(2)) : null);
+
+  // Calcular extra EV% por elegir la mejor casa vs promedio de mercado
+  Object.keys(best).forEach((k) => {
+    const avgOdd = avg(buckets[k]);
+    if (avgOdd && best[k].odd > avgOdd) {
+      best[k].extraEvPct = Number((((best[k].odd / avgOdd) - 1) * 100).toFixed(1));
+    } else {
+      best[k].extraEvPct = 0;
+    }
+  });
+
+  // Cuota base seleccionada (casa preferida o promedio)
+  const chosenOdds = {};
+  let sourceName = 'Promedio Mercado';
+  if (preferredBookmaker === 'average') {
+    Object.keys(buckets).forEach((k) => {
+      const val = avg(buckets[k]);
+      if (val) chosenOdds[k] = val;
+    });
+  } else {
+    const chosen =
+      matchedEvent.bookmakers.find((b) => b.key.toLowerCase().includes(preferredBookmaker)) ||
+      matchedEvent.bookmakers[0];
+    sourceName = chosen.title || chosen.key;
+
+    const h2h = chosen.markets?.find((m) => m.key === 'h2h');
+    if (h2h?.outcomes) {
+      const ho = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.home_team));
+      const ao = h2h.outcomes.find((o) => fuzzyTeamMatch(o.name, matchedEvent.away_team));
+      const dr = h2h.outcomes.find((o) => o.name.toLowerCase() === 'draw');
+      if (ho?.price && dr?.price && ao?.price) {
+        chosenOdds.homeWin = Number(ho.price);
+        chosenOdds.draw = Number(dr.price);
+        chosenOdds.awayWin = Number(ao.price);
+      }
+    }
+    const tot = chosen.markets?.find((m) => m.key === 'totals');
+    if (tot?.outcomes) {
+      const ov25 = tot.outcomes.find((o) => o.name === 'Over' && Number(o.point) === 2.5);
+      const un25 = tot.outcomes.find((o) => o.name === 'Under' && Number(o.point) === 2.5);
+      if (ov25?.price && un25?.price) {
+        chosenOdds.over25 = Number(ov25.price);
+        chosenOdds.under25 = Number(un25.price);
+      }
+    }
+    const bttsM = chosen.markets?.find((m) => m.key === 'btts');
+    if (bttsM?.outcomes) {
+      const by = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'yes');
+      const bn = bttsM.outcomes.find((o) => o.name.toLowerCase() === 'no');
+      if (by?.price && bn?.price) {
+        chosenOdds.bttsYes = Number(by.price);
+        chosenOdds.bttsNo = Number(bn.price);
+      }
+    }
+  }
+
+  return {
+    sourceName,
+    bookmakersCount: matchedEvent.bookmakers.length,
+    chosenOdds,
+    bestLines: best
+  };
+}
+
+/**
+ * Construye mercados derivados exactos desde la matriz Dixon-Coles 7x7:
+ * - Doble Oportunidad (1X, X2, 12)
+ * - Empate No Acción (DNB Local, DNB Visita)
+ * - Over/Under 1.5 Goles y Over/Under 3.5 Goles
+ * Las cuotas se derivan matemáticamente de las cuotas reales 1X2 / O2.5 (con margen típico 4.5%)
+ * o usan las líneas exactas de The Odds API si existen.
+ */
+export function buildDerivedDixonColesMarkets(matrix, activeMatch, odds, dv1X2, dvOU25, oddsSources, bestLines = {}) {
+  let pH = 0;
+  let pD = 0;
+  let pA = 0;
+  let pO15 = 0;
+  let pO35 = 0;
+
+  for (let h = 0; h <= 6; h++) {
+    for (let a = 0; a <= 6; a++) {
+      const p = matrix[h][a].probPct;
+      if (h > a) pH += p;
+      else if (h === a) pD += p;
+      else pA += p;
+      if (h + a >= 2) pO15 += p;
+      if (h + a >= 4) pO35 += p;
+    }
+  }
+
+  const h2hReal = Boolean(oddsSources?.h2h);
+  const totalsReal = Boolean(oddsSources?.totals);
+  const fairH = (dv1X2?.fairPcts?.[0] || 33.3) / 100;
+  const fairD = (dv1X2?.fairPcts?.[1] || 33.3) / 100;
+  const fairA = (dv1X2?.fairPcts?.[2] || 33.3) / 100;
+  const marginFactor = 0.955; // ~4.5% overround estándar de casa en derivados
+
+  const toBookOdd = (fairProb) =>
+    Number(Math.max(1.06, Math.min(15.0, marginFactor / Math.max(0.05, fairProb))).toFixed(2));
+
+  // Doble Oportunidad derivada de 1X2
+  const fair1X = Math.min(0.95, fairH + fairD);
+  const fairX2 = Math.min(0.95, fairD + fairA);
+  const fair12 = Math.min(0.95, fairH + fairA);
+
+  // DNB (Draw No Bet) derivado de 1X2
+  const fairDnbH = fairH / Math.max(0.05, fairH + fairA);
+  const fairDnbA = fairA / Math.max(0.05, fairH + fairA);
+  const modelDnbH = (pH / Math.max(0.1, pH + pA)) * 100;
+  const modelDnbA = (pA / Math.max(0.1, pH + pA)) * 100;
+
+  // Líneas 1.5 y 3.5 goles (si The Odds API trae línea exacta la usamos; si no, derivamos de O2.5)
+  const fairO25 = (dvOU25?.fairPcts?.[0] || 50) / 100;
+  const shiftO15 = Math.max(0.55, Math.min(0.92, (pO15 / 100) * 0.65 + Math.min(0.92, fairO25 + 0.24) * 0.35));
+  const shiftO35 = Math.max(0.08, Math.min(0.65, (pO35 / 100) * 0.65 + Math.max(0.08, fairO25 - 0.23) * 0.35));
+
+  const oddO15 = bestLines?.over15?.odd || toBookOdd(shiftO15);
+  const oddU15 = bestLines?.under15?.odd || toBookOdd(1 - shiftO15);
+  const oddO35 = bestLines?.over35?.odd || toBookOdd(shiftO35);
+  const oddU35 = bestLines?.under35?.odd || toBookOdd(1 - shiftO35);
+
+  return [
+    {
+      key: 'dc1X',
+      label: `Doble Oportunidad ${activeMatch.homeTeam.name} o Empate (1X)`,
+      group: 'Derivados',
+      oddsGroup: 'h2h',
+      isDerived: true,
+      baseProb: Math.min(96, pH + pD),
+      odd: toBookOdd(fair1X),
+      fairMarket: Number((fair1X * 100).toFixed(1)),
+      vig: dv1X2.vigPct,
+      sign: 0.6,
+      hasRealOddsOverride: h2hReal
+    },
+    {
+      key: 'dcX2',
+      label: `Doble Oportunidad Empate o ${activeMatch.awayTeam.name} (X2)`,
+      group: 'Derivados',
+      oddsGroup: 'h2h',
+      isDerived: true,
+      baseProb: Math.min(96, pD + pA),
+      odd: toBookOdd(fairX2),
+      fairMarket: Number((fairX2 * 100).toFixed(1)),
+      vig: dv1X2.vigPct,
+      sign: -0.6,
+      hasRealOddsOverride: h2hReal
+    },
+    {
+      key: 'dnbHome',
+      label: `Sin Empate (DNB) ${activeMatch.homeTeam.name}`,
+      group: 'Derivados',
+      oddsGroup: 'h2h',
+      isDerived: true,
+      baseProb: modelDnbH,
+      odd: toBookOdd(fairDnbH),
+      fairMarket: Number((fairDnbH * 100).toFixed(1)),
+      vig: dv1X2.vigPct,
+      sign: 0.85,
+      hasRealOddsOverride: h2hReal
+    },
+    {
+      key: 'dnbAway',
+      label: `Sin Empate (DNB) ${activeMatch.awayTeam.name}`,
+      group: 'Derivados',
+      oddsGroup: 'h2h',
+      isDerived: true,
+      baseProb: modelDnbA,
+      odd: toBookOdd(fairDnbA),
+      fairMarket: Number((fairDnbA * 100).toFixed(1)),
+      vig: dv1X2.vigPct,
+      sign: -0.85,
+      hasRealOddsOverride: h2hReal
+    },
+    {
+      key: 'over15',
+      label: 'Más de 1.5 Goles',
+      group: 'Derivados',
+      oddsGroup: 'totals',
+      isDerived: !bestLines?.over15?.odd,
+      baseProb: pO15,
+      odd: oddO15,
+      fairMarket: Number((shiftO15 * 100).toFixed(1)),
+      vig: dvOU25.vigPct,
+      sign: 0.15,
+      hasRealOddsOverride: totalsReal || Boolean(bestLines?.over15?.odd)
+    },
+    {
+      key: 'under35',
+      label: 'Menos de 3.5 Goles',
+      group: 'Derivados',
+      oddsGroup: 'totals',
+      isDerived: !bestLines?.under35?.odd,
+      baseProb: 100 - pO35,
+      odd: oddU35,
+      fairMarket: Number(((1 - shiftO35) * 100).toFixed(1)),
+      vig: dvOU25.vigPct,
+      sign: -0.15,
+      hasRealOddsOverride: totalsReal || Boolean(bestLines?.under35?.odd)
+    },
+    {
+      key: 'over35',
+      label: 'Más de 3.5 Goles',
+      group: 'Derivados',
+      oddsGroup: 'totals',
+      isDerived: !bestLines?.over35?.odd,
+      baseProb: pO35,
+      odd: oddO35,
+      fairMarket: Number((shiftO35 * 100).toFixed(1)),
+      vig: dvOU25.vigPct,
+      sign: 0.2,
+      hasRealOddsOverride: totalsReal || Boolean(bestLines?.over35?.odd)
+    },
+    {
+      key: 'under15',
+      label: 'Menos de 1.5 Goles',
+      group: 'Derivados',
+      oddsGroup: 'totals',
+      isDerived: !bestLines?.under15?.odd,
+      baseProb: 100 - pO15,
+      odd: oddU15,
+      fairMarket: Number(((1 - shiftO15) * 100).toFixed(1)),
+      vig: dvOU25.vigPct,
+      sign: -0.15,
+      hasRealOddsOverride: totalsReal || Boolean(bestLines?.under15?.odd)
+    }
+  ];
+}
+
+/**
  * Calcula métricas de retorno, riesgo (desviación estándar), Sharpe deportivo
  * y tasa de crecimiento logarítmico de Kelly (G) para una apuesta individual.
  */
@@ -72,18 +473,12 @@ export function computeRiskMetrics(probPct, decimalOdd, kellyFraction = 0.25, ma
   const o = Math.max(1.01, Number(decimalOdd) || 1.01);
   const q = 1 - p;
 
-  // Retorno esperado por unidad apostada: mu = p*(o - 1) - (1 - p)
   const mu = p * (o - 1) - q;
   const evPct = mu * 100;
-
-  // Varianza y desviación estándar (riesgo)
   const variance = p * Math.pow(o - 1 - mu, 2) + q * Math.pow(-1 - mu, 2);
   const sigma = Math.sqrt(Math.max(1e-9, variance));
-
-  // Índice de Sharpe / Eficiencia deportiva: S = mu / sigma
   const sharpe = mu / sigma;
 
-  // Fracción de Kelly acotada al tope del perfil
   let stakePct = 0;
   if (mu > 0 && o > 1) {
     const fullKelly = mu / (o - 1);
@@ -91,17 +486,13 @@ export function computeRiskMetrics(probPct, decimalOdd, kellyFraction = 0.25, ma
   }
   const f = Math.min(0.95, Math.max(0, stakePct / 100));
 
-  // Tasa de crecimiento logarítmico (Kelly Growth Rate):
-  // G = p * ln(1 + f*(o - 1)) + (1 - p) * ln(1 - f)
   const growthRate =
     f > 0 && 1 - f > 0 && 1 + f * (o - 1) > 0
       ? p * Math.log(1 + f * (o - 1)) + q * Math.log(1 - f)
       : 0;
 
-  // Función objetivo compuesta (premia crecimiento logarítmico + eficiencia por unidad de riesgo)
   const objectiveScore = growthRate * 1000 + sharpe * 10;
 
-  // Clasificación legible de varianza
   let varianceLevel = 'Baja';
   if (sigma >= 1.65 || p < 0.3) varianceLevel = 'Alta';
   else if (sigma >= 1.05 || p < 0.5) varianceLevel = 'Media';
@@ -110,7 +501,7 @@ export function computeRiskMetrics(probPct, decimalOdd, kellyFraction = 0.25, ma
     mu: Number(mu.toFixed(4)),
     sigma: Number(sigma.toFixed(3)),
     sharpe: Number(sharpe.toFixed(3)),
-    growthRate: Number((growthRate * 100).toFixed(4)), // en % de crecimiento logarítmico
+    growthRate: Number((growthRate * 100).toFixed(4)),
     growthRaw: growthRate,
     objectiveScore: Number(objectiveScore.toFixed(4)),
     varianceLevel,
@@ -121,7 +512,6 @@ export function computeRiskMetrics(probPct, decimalOdd, kellyFraction = 0.25, ma
 
 /**
  * Clasifica un mercado evaluado bajo las restricciones duras del perfil de riesgo.
- * Aísla los picks de baja probabilidad / cuota muy alta en 'longshot' para no contaminar 'recommended'.
  */
 export function classifyMarketByProfile(market, profile) {
   if (market.contraReason) {
@@ -142,7 +532,6 @@ export function classifyMarketByProfile(market, profile) {
   const o = Number(market.odd);
   const ev = Number(market.evPct);
 
-  // Regla de aislamiento: +EV positivo pero fuera de restricciones duras de probabilidad o cuota alta
   if (ev > 0 && (p < profile.minProbPct || o > profile.maxOdd)) {
     const causes = [];
     if (p < profile.minProbPct) causes.push(`probabilidad ${p}% < ${profile.minProbPct}%`);
@@ -153,7 +542,6 @@ export function classifyMarketByProfile(market, profile) {
     };
   }
 
-  // Cuota demasiado baja para el perfil
   if (ev > 0 && o < profile.minOdd) {
     return {
       verdict: 'caution',
@@ -161,7 +549,6 @@ export function classifyMarketByProfile(market, profile) {
     };
   }
 
-  // Cumple todas las restricciones duras del perfil
   if (ev >= profile.minEvPct && p >= profile.minProbPct && o >= profile.minOdd && o <= profile.maxOdd) {
     return {
       verdict: 'recommended',
@@ -169,7 +556,6 @@ export function classifyMarketByProfile(market, profile) {
     };
   }
 
-  // Zona marginal: EV positivo pero por debajo del mínimo del perfil
   if (ev >= 0) {
     return {
       verdict: 'caution',
@@ -185,8 +571,6 @@ export function classifyMarketByProfile(market, profile) {
 
 /**
  * Asignación Óptima de Capital Diario (Problema de la Mochila / Budget Constraint).
- * Si la suma de stakes supera maxDailyExposurePct, reasigna proporcionalmente
- * ponderando por tasa de crecimiento logarítmico G (respetando el tope individual).
  */
 export function allocateDailyBudget(picks, maxDailyExposurePct, maxStakePerPickPct) {
   if (!Array.isArray(picks) || picks.length === 0) {
@@ -213,13 +597,11 @@ export function allocateDailyBudget(picks, maxDailyExposurePct, maxStakePerPickP
     };
   }
 
-  // Ponderación por tasa de crecimiento G (con piso positivo para no anular picks válidos)
   const weights = picks.map((p) => Math.max(1e-5, Number(p.growthRaw || 0)));
   let remainingBudget = maxDailyExposurePct;
   const allocated = new Array(picks.length).fill(0);
   const capped = new Array(picks.length).fill(false);
 
-  // Water-filling iterativo respetando tope individual de cada pick
   for (let iter = 0; iter < picks.length; iter++) {
     let activeWeightSum = 0;
     for (let i = 0; i < picks.length; i++) {
@@ -267,30 +649,34 @@ export function allocateDailyBudget(picks, maxDailyExposurePct, maxStakePerPickP
 }
 
 /**
- * Extrae el escenario más probable del partido (1X2 y línea de goles 2.5)
- * para mostrar contexto claro separado de las recomendaciones de valor.
+ * Extrae el escenario más probable del partido (1X2 y línea de goles 2.5).
  */
 export function getMostProbableScenario(markets) {
   const m1x2 = markets.filter((m) => m.group === '1X2');
   const mGoals = markets.filter((m) => m.key === 'over25' || m.key === 'under25');
 
-  const top1x2 = m1x2.length
-    ? [...m1x2].sort((a, b) => b.prob - a.prob)[0]
-    : null;
-  const topGoals = mGoals.length
-    ? [...mGoals].sort((a, b) => b.prob - a.prob)[0]
-    : null;
+  const top1x2 = m1x2.length ? [...m1x2].sort((a, b) => b.prob - a.prob)[0] : null;
+  const topGoals = mGoals.length ? [...mGoals].sort((a, b) => b.prob - a.prob)[0] : null;
 
   return { top1x2, topGoals };
 }
 
 /**
- * Optimizador Combinatorio de Parlays / Combinadas (Investigación de Operaciones).
- * Restricción crítica de independencia: máximo 1 selección por partido.
- * Evalúa combinaciones válidas de 2 a 4 patas según las restricciones del perfil.
+ * Optimizador Combinatorio de Parlays 2.0 (Investigación de Operaciones).
+ * Soporta:
+ * - Independencia estricta: máx 1 pata por partido
+ * - Mercados derivados Dixon-Coles (1X, X2, DNB, O/U 1.5, O/U 3.5)
+ * - Partidos fijados obligatorios (pinnedMatchIds) y exclusión de empates (excludeDraws)
+ * - Control anti-concentración por partido (existingMatchExposureMap)
  */
-export function optimizeParlays(matchEntries, profile) {
-  // Filtrar solo partidos que pasan Modo Seguro (sin estadísticas de relleno)
+export function optimizeParlays(matchEntries, profile, options = {}) {
+  const {
+    pinnedMatchIds = [],
+    excludeDraws = false,
+    allowDerivedMarkets = true,
+    existingMatchExposureMap = {}
+  } = options;
+
   const safeMatches = (matchEntries || []).filter(
     (entry) => entry && !entry.isSafeModeLocked && Array.isArray(entry.markets)
   );
@@ -300,6 +686,7 @@ export function optimizeParlays(matchEntries, profile) {
     rejectedByProb: 0,
     rejectedByOdd: 0,
     rejectedByEv: 0,
+    rejectedByPinned: 0,
     matchesWithoutRealOdds: 0,
     bestNearMiss: null
   };
@@ -313,17 +700,24 @@ export function optimizeParlays(matchEntries, profile) {
     };
   }
 
-  // Seleccionar hasta 3 mejores candidatos por partido (independientes, verificados con cuota real)
+  const pinnedSet = new Set(pinnedMatchIds);
+  const maxPerMatch = profile.maxMatchExposurePct || 6.0;
+
   const perMatchCandidates = safeMatches
     .map((entry) => {
       const hasAnyRealOdds = entry.markets.some((m) => m.hasRealOdds && m.hasRealStats);
       if (!hasAnyRealOdds) stats.matchesWithoutRealOdds += 1;
 
-      const valid = entry.markets
+      const allMarkets = [
+        ...entry.markets,
+        ...(allowDerivedMarkets && Array.isArray(entry.derivedMarkets) ? entry.derivedMarkets : [])
+      ];
+
+      const valid = allMarkets
         .filter((m) => {
           if (m.contraReason || m.unverifiedBlockReason) return false;
           if (!m.hasRealOdds || !m.hasRealStats) return false;
-          // Permitir patas sólidas de alta probabilidad (hasta -3.5% EV individual; el parlay final sí exige EV > 0%)
+          if (excludeDraws && m.key === 'draw') return false;
           return m.prob >= Math.max(22, profile.minProbPct - 15) && m.evPct >= -3.5 && m.odd >= 1.12;
         })
         .sort((a, b) => b.objectiveScore - a.objectiveScore)
@@ -335,6 +729,9 @@ export function optimizeParlays(matchEntries, profile) {
           date: entry.date,
           marketKey: m.key,
           marketLabel: m.label,
+          isDerived: Boolean(m.isDerived),
+          bestBookie: m.bestBookie || null,
+          extraEvPct: m.extraEvPct || 0,
           probPct: m.prob,
           odd: m.odd,
           evPct: m.evPct,
@@ -353,11 +750,28 @@ export function optimizeParlays(matchEntries, profile) {
     };
   }
 
-  // Limitar a 10 partidos top para mantener la búsqueda combinatoria instantánea (< 5ms)
-  const pool = perMatchCandidates.slice(0, 10);
+  // Asegurar que los partidos fijados estén al principio del pool
+  const sortedPool = [...perMatchCandidates].sort((a, b) => {
+    const aPin = pinnedSet.has(a[0].matchId) ? 0 : 1;
+    const bPin = pinnedSet.has(b[0].matchId) ? 0 : 1;
+    return aPin - bPin;
+  });
+
+  const pool = sortedPool.slice(0, 10);
   const results = [];
 
   const evaluateCombo = (legs) => {
+    // Verificar que todos los partidos fijados estén incluidos
+    if (pinnedSet.size > 0) {
+      const legMatchIds = new Set(legs.map((l) => l.matchId));
+      for (const pid of pinnedSet) {
+        if (!legMatchIds.has(pid)) {
+          stats.rejectedByPinned += 1;
+          return;
+        }
+      }
+    }
+
     stats.totalEvaluated += 1;
     const jointProb = legs.reduce((acc, l) => acc * (l.probPct / 100), 1);
     const jointProbPct = jointProb * 100;
@@ -365,7 +779,6 @@ export function optimizeParlays(matchEntries, profile) {
     const combinedEv = jointProb * combinedOdd - 1;
     const combinedEvPct = combinedEv * 100;
 
-    // Guardar la mejor aproximación (con sus patas y motivo exacto) si ninguna pasa todos los filtros
     if (!stats.bestNearMiss || combinedEvPct > stats.bestNearMiss.combinedEvPct) {
       const missedRules = [];
       if (jointProbPct < profile.parlayMinProbPct) {
@@ -389,7 +802,6 @@ export function optimizeParlays(matchEntries, profile) {
       };
     }
 
-    // Restricciones duras del perfil para combinadas
     if (jointProbPct < profile.parlayMinProbPct) {
       stats.rejectedByProb += 1;
       return;
@@ -403,7 +815,6 @@ export function optimizeParlays(matchEntries, profile) {
       return;
     }
 
-    // Kelly conservador para combinadas: descuento adicional por riesgo compuesto
     const parlayKellyFrac = profile.kellyFraction * profile.parlayKellyDiscount;
     const metrics = computeRiskMetrics(
       jointProbPct,
@@ -411,9 +822,21 @@ export function optimizeParlays(matchEntries, profile) {
       parlayKellyFrac,
       profile.parlayMaxStakePct
     );
-    // Piso operativo mínimo (0.25%) cuando EV combinado > 0 para evitar stakes redondeados a 0.00%
-    const effectiveStakePct =
-      metrics.stakePct > 0 ? Math.max(0.25, metrics.stakePct) : 0.25;
+
+    // Control anti-concentración: limitar stake si algún partido ya tiene exposición en Bitácora
+    let allowedByEventCap = profile.parlayMaxStakePct;
+    let exposureCappedByMatch = null;
+    legs.forEach((l) => {
+      const used = Number(existingMatchExposureMap[l.matchLabel] || 0);
+      const room = Math.max(0, maxPerMatch - used);
+      if (room < allowedByEventCap) {
+        allowedByEventCap = room;
+        exposureCappedByMatch = l.matchLabel;
+      }
+    });
+
+    const baseStake = metrics.stakePct > 0 ? Math.max(0.25, metrics.stakePct) : 0.25;
+    const finalStake = Number(Math.min(profile.parlayMaxStakePct, allowedByEventCap, baseStake).toFixed(2));
 
     results.push({
       id: legs.map((l) => `${l.matchId}:${l.marketKey}`).join('|'),
@@ -428,13 +851,13 @@ export function optimizeParlays(matchEntries, profile) {
       growthRaw: metrics.growthRaw,
       objectiveScore: metrics.objectiveScore,
       varianceLevel: metrics.varianceLevel,
-      stakePct: Number(Math.min(profile.parlayMaxStakePct, effectiveStakePct).toFixed(2))
+      stakePct: finalStake,
+      exposureCappedByMatch: finalStake < baseStake ? exposureCappedByMatch : null
     });
   };
 
-  // Backtracking combinatorio: máximo 1 pata por partido (independencia estricta)
   const maxLegs = Math.min(profile.parlayMaxLegs, pool.length);
-  const minLegs = profile.parlayMinLegs;
+  const minLegs = Math.max(profile.parlayMinLegs, pinnedSet.size);
 
   const dfs = (matchIdx, currentLegs) => {
     if (currentLegs.length >= minLegs) {
@@ -443,7 +866,6 @@ export function optimizeParlays(matchEntries, profile) {
     if (currentLegs.length === maxLegs || matchIdx >= pool.length) return;
 
     for (let i = matchIdx; i < pool.length; i++) {
-      // Poda: si no quedan suficientes partidos para alcanzar minLegs
       if (currentLegs.length + (pool.length - i) < minLegs) break;
       const options = pool[i];
       for (let j = 0; j < options.length; j++) {
@@ -455,8 +877,6 @@ export function optimizeParlays(matchEntries, profile) {
   };
 
   dfs(0, []);
-
-  // Ordenar por función objetivo (crecimiento logarítmico + Sharpe) y devolver top 8 únicas
   results.sort((a, b) => b.objectiveScore - a.objectiveScore);
 
   return {
@@ -464,5 +884,89 @@ export function optimizeParlays(matchEntries, profile) {
     eligibleMatchesCount: perMatchCandidates.length,
     blockedMatchesCount: (matchEntries || []).length - safeMatches.length,
     stats
+  };
+}
+
+/**
+ * Simulador Monte Carlo de Portafolio Diario (10,000 simulaciones).
+ * Evalúa el riesgo real conjunto de las apuestas del día:
+ * - Probabilidad de terminar el día en verde
+ * - VaR 95% (peor caída en el 5% de días malos)
+ * - Percentil 90 (escenario alcista)
+ * - Proyección de bankroll a 30 y 90 jornadas
+ */
+export function runMonteCarloPortfolio(tickets, bankroll, trials = 10000) {
+  const valid = (tickets || []).filter((t) => t.stakePct > 0 && t.probPct > 0 && t.odd > 1.01);
+  if (valid.length === 0 || !bankroll) return null;
+
+  // PRNG determinístico rápido (Mulberry32) para resultados estables sin saltos visuales
+  let seed = 0x9e3779b9 ^ (valid.length * 2654435761);
+  const rand = () => {
+    seed |= 0;
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  const dailyReturnsPct = new Float64Array(trials);
+  let greenDays = 0;
+  let sumReturnPct = 0;
+
+  for (let i = 0; i < trials; i++) {
+    let dayPnlPct = 0;
+    for (let j = 0; j < valid.length; j++) {
+      const tk = valid[j];
+      if (rand() < tk.probPct / 100) {
+        dayPnlPct += tk.stakePct * (tk.odd - 1);
+      } else {
+        dayPnlPct -= tk.stakePct;
+      }
+    }
+    dailyReturnsPct[i] = dayPnlPct;
+    sumReturnPct += dayPnlPct;
+    if (dayPnlPct > 0) greenDays += 1;
+  }
+
+  dailyReturnsPct.sort();
+  const var95Pct = dailyReturnsPct[Math.floor(trials * 0.05)];
+  const medianPct = dailyReturnsPct[Math.floor(trials * 0.5)];
+  const p90Pct = dailyReturnsPct[Math.floor(trials * 0.9)];
+  const expectedProfitPct = sumReturnPct / trials;
+
+  // Proyección compuesta a 30 y 90 jornadas (muestreando días de la distribución empírica)
+  const projectHorizon = (days) => {
+    const horizonTrials = 1500;
+    const finals = new Float64Array(horizonTrials);
+    for (let i = 0; i < horizonTrials; i++) {
+      let equity = bankroll;
+      for (let d = 0; d < days; d++) {
+        const samplePct = dailyReturnsPct[Math.floor(rand() * trials)];
+        equity = Math.max(0, equity * (1 + samplePct / 100));
+      }
+      finals[i] = equity;
+    }
+    finals.sort();
+    return {
+      p10: Math.round(finals[Math.floor(horizonTrials * 0.1)]),
+      p50: Math.round(finals[Math.floor(horizonTrials * 0.5)]),
+      p90: Math.round(finals[Math.floor(horizonTrials * 0.9)])
+    };
+  };
+
+  return {
+    trials,
+    ticketCount: valid.length,
+    totalRiskPct: Number(valid.reduce((s, t) => s + t.stakePct, 0).toFixed(2)),
+    probGreenDayPct: Number(((greenDays / trials) * 100).toFixed(1)),
+    expectedProfitPct: Number(expectedProfitPct.toFixed(2)),
+    expectedProfitMoney: Math.round((bankroll * expectedProfitPct) / 100),
+    var95Pct: Number(var95Pct.toFixed(2)),
+    var95Money: Math.round((bankroll * var95Pct) / 100),
+    medianPct: Number(medianPct.toFixed(2)),
+    p90Pct: Number(p90Pct.toFixed(2)),
+    p90Money: Math.round((bankroll * p90Pct) / 100),
+    horizon30d: projectHorizon(30),
+    horizon90d: projectHorizon(90)
   };
 }
