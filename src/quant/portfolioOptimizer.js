@@ -295,26 +295,39 @@ export function optimizeParlays(matchEntries, profile) {
     (entry) => entry && !entry.isSafeModeLocked && Array.isArray(entry.markets)
   );
 
+  const stats = {
+    totalEvaluated: 0,
+    rejectedByProb: 0,
+    rejectedByOdd: 0,
+    rejectedByEv: 0,
+    matchesWithoutRealOdds: 0,
+    bestNearMiss: null
+  };
+
   if (safeMatches.length < profile.parlayMinLegs) {
     return {
       parlays: [],
       eligibleMatchesCount: safeMatches.length,
-      blockedMatchesCount: (matchEntries || []).length - safeMatches.length
+      blockedMatchesCount: (matchEntries || []).length - safeMatches.length,
+      stats
     };
   }
 
-  // Seleccionar hasta 2 mejores candidatos por partido (alta probabilidad, verificados, EV >= -1.5%)
+  // Seleccionar hasta 3 mejores candidatos por partido (independientes, verificados con cuota real)
   const perMatchCandidates = safeMatches
     .map((entry) => {
+      const hasAnyRealOdds = entry.markets.some((m) => m.hasRealOdds && m.hasRealStats);
+      if (!hasAnyRealOdds) stats.matchesWithoutRealOdds += 1;
+
       const valid = entry.markets
         .filter((m) => {
           if (m.contraReason || m.unverifiedBlockReason) return false;
           if (!m.hasRealOdds || !m.hasRealStats) return false;
-          // Permitir selecciones sólidas de alta probabilidad con EV >= -1.5%
-          return m.prob >= Math.max(25, profile.minProbPct - 10) && m.evPct >= -1.5 && m.odd >= 1.15;
+          // Permitir patas sólidas de alta probabilidad (hasta -3.5% EV individual; el parlay final sí exige EV > 0%)
+          return m.prob >= Math.max(22, profile.minProbPct - 15) && m.evPct >= -3.5 && m.odd >= 1.12;
         })
         .sort((a, b) => b.objectiveScore - a.objectiveScore)
-        .slice(0, 2)
+        .slice(0, 3)
         .map((m) => ({
           matchId: entry.matchId,
           matchLabel: entry.matchLabel,
@@ -334,8 +347,9 @@ export function optimizeParlays(matchEntries, profile) {
   if (perMatchCandidates.length < profile.parlayMinLegs) {
     return {
       parlays: [],
-      eligibleMatchesCount: safeMatches.length,
-      blockedMatchesCount: (matchEntries || []).length - safeMatches.length
+      eligibleMatchesCount: perMatchCandidates.length,
+      blockedMatchesCount: (matchEntries || []).length - safeMatches.length,
+      stats
     };
   }
 
@@ -344,17 +358,36 @@ export function optimizeParlays(matchEntries, profile) {
   const results = [];
 
   const evaluateCombo = (legs) => {
+    stats.totalEvaluated += 1;
     const jointProb = legs.reduce((acc, l) => acc * (l.probPct / 100), 1);
     const jointProbPct = jointProb * 100;
     const combinedOdd = legs.reduce((acc, l) => acc * l.odd, 1);
-
-    // Restricciones duras del perfil para combinadas
-    if (jointProbPct < profile.parlayMinProbPct) return;
-    if (combinedOdd < profile.parlayMinOdd || combinedOdd > profile.parlayMaxOdd) return;
-
     const combinedEv = jointProb * combinedOdd - 1;
     const combinedEvPct = combinedEv * 100;
-    if (combinedEvPct <= 0) return;
+
+    // Guardar la mejor aproximación para diagnóstico si ninguna pasa todos los filtros
+    if (!stats.bestNearMiss || combinedEvPct > stats.bestNearMiss.combinedEvPct) {
+      stats.bestNearMiss = {
+        legCount: legs.length,
+        jointProbPct: Number(jointProbPct.toFixed(1)),
+        combinedOdd: Number(combinedOdd.toFixed(2)),
+        combinedEvPct: Number(combinedEvPct.toFixed(2))
+      };
+    }
+
+    // Restricciones duras del perfil para combinadas
+    if (jointProbPct < profile.parlayMinProbPct) {
+      stats.rejectedByProb += 1;
+      return;
+    }
+    if (combinedOdd < profile.parlayMinOdd || combinedOdd > profile.parlayMaxOdd) {
+      stats.rejectedByOdd += 1;
+      return;
+    }
+    if (combinedEvPct <= 0) {
+      stats.rejectedByEv += 1;
+      return;
+    }
 
     // Kelly conservador para combinadas: descuento adicional por riesgo compuesto
     const parlayKellyFrac = profile.kellyFraction * profile.parlayKellyDiscount;
@@ -414,7 +447,8 @@ export function optimizeParlays(matchEntries, profile) {
 
   return {
     parlays: results.slice(0, 8),
-    eligibleMatchesCount: safeMatches.length,
-    blockedMatchesCount: (matchEntries || []).length - safeMatches.length
+    eligibleMatchesCount: perMatchCandidates.length,
+    blockedMatchesCount: (matchEntries || []).length - safeMatches.length,
+    stats
   };
 }

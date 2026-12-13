@@ -156,7 +156,9 @@ export default function ParlayOptimizerTab({
                       </div>
                       <div className="flex items-center justify-between text-[11px] text-zinc-400">
                         <span className="truncate">{entry.leagueName}</span>
-                        <span className="font-mono text-[10px] shrink-0">{entry.date}</span>
+                        <span className="font-mono text-[10px] shrink-0">
+                          {(entry.markets || []).filter((m) => m.hasRealOdds && m.hasRealStats).length} cuotas reales
+                        </span>
                       </div>
                     </div>
                   </label>
@@ -169,16 +171,35 @@ export default function ParlayOptimizerTab({
         {/* COMBINADAS ÓPTIMAS */}
         <section className="min-w-0 w-full lg:col-span-8 space-y-3">
           {optimization.parlays.length === 0 ? (
-            <div className="bg-[#111113] rounded-xl border border-[#27272A] p-8 text-center space-y-2.5">
+            <div className="bg-[#111113] rounded-xl border border-[#27272A] p-6 sm:p-8 text-center space-y-3">
               <AlertTriangle className="w-6 h-6 text-amber-400 mx-auto" />
               <h3 className="text-sm font-semibold text-white">
                 Sin combinadas válidas bajo el perfil {activeProfile.name}
               </h3>
               <p className="text-xs text-zinc-400 max-w-lg mx-auto leading-relaxed">
-                {optimization.eligibleMatchesCount < activeProfile.parlayMinLegs
-                  ? `Necesitas al menos ${activeProfile.parlayMinLegs} partidos verificados (sin Modo Seguro) en el pool. Abre más encuentros en el Analizador para añadirlos automáticamente.`
-                  : `Ninguna combinación de ${activeProfile.parlayMinLegs}–${activeProfile.parlayMaxLegs} partidos cumple simultáneamente cuota (@${activeProfile.parlayMinOdd.toFixed(2)}–@${activeProfile.parlayMaxOdd.toFixed(2)}), probabilidad ≥ ${activeProfile.parlayMinProbPct}% y EV combinado positivo. Prueba otro perfil o añade más encuentros.`}
+                {optimization.stats?.matchesWithoutRealOdds > 0 && optimization.eligibleMatchesCount < activeProfile.parlayMinLegs
+                  ? `${optimization.stats.matchesWithoutRealOdds} partido(s) seleccionado(s) no tienen cuotas reales de The Odds API (o no se editaron manualmente). Necesitas al menos ${activeProfile.parlayMinLegs} partidos con stats y cuotas reales.`
+                  : optimization.eligibleMatchesCount < activeProfile.parlayMinLegs
+                  ? `Necesitas al menos ${activeProfile.parlayMinLegs} partidos aptos con cuotas reales en el pool (actualmente tienes ${optimization.eligibleMatchesCount}). Abre más encuentros en el Analizador.`
+                  : `Se evaluaron ${optimization.stats?.totalEvaluated || 0} combinaciones válidas, pero ninguna cumplió todos los filtros del perfil (cuota @${activeProfile.parlayMinOdd.toFixed(2)}–@${activeProfile.parlayMaxOdd.toFixed(2)}, prob ≥ ${activeProfile.parlayMinProbPct}% y EV > 0%).`}
               </p>
+              {optimization.stats?.totalEvaluated > 0 && (
+                <div className="inline-flex flex-wrap justify-center gap-2 text-[11px] font-mono text-zinc-400 bg-[#18181B] border border-[#27272A] rounded-lg px-3 py-2">
+                  <span>Desc. por prob: {optimization.stats.rejectedByProb}</span>
+                  <span>·</span>
+                  <span>Por cuota: {optimization.stats.rejectedByOdd}</span>
+                  <span>·</span>
+                  <span>Por EV ≤ 0: {optimization.stats.rejectedByEv}</span>
+                  {optimization.stats.bestNearMiss && (
+                    <>
+                      <span>·</span>
+                      <span className="text-zinc-200">
+                        Mejor hallada: @{optimization.stats.bestNearMiss.combinedOdd} ({optimization.stats.bestNearMiss.jointProbPct}%, {optimization.stats.bestNearMiss.combinedEvPct >= 0 ? '+' : ''}{optimization.stats.bestNearMiss.combinedEvPct}% EV)
+                      </span>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
