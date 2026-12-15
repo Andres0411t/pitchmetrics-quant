@@ -1554,7 +1554,16 @@ export default function App() {
         const compCode = fixture.competitionCode;
         const oddsSportKey = COMPETITION_TO_ODDS_SPORT[compCode];
 
-        const [standRes, homeRecRes, awayRecRes, oddsRes] = await Promise.allSettled([
+        const espnStatsUrl =
+          typeof window !== 'undefined' && window.location?.origin
+            ? `${window.location.origin}/api/espn-stats?comp=${encodeURIComponent(compCode || '')}&league=${encodeURIComponent(
+                fixture.leagueName || ''
+              )}&home=${encodeURIComponent(fixture.homeTeam.fullName || fixture.homeTeam.name || '')}&away=${encodeURIComponent(
+                fixture.awayTeam.fullName || fixture.awayTeam.name || ''
+              )}`
+            : null;
+
+        const [standRes, homeRecRes, awayRecRes, oddsRes, espnRes] = await Promise.allSettled([
           compCode
             ? fetchFootballData(`/competitions/${compCode}/standings`, `fd_stand_${compCode}`)
             : Promise.reject(new Error('Sin código de competición.')),
@@ -1568,6 +1577,9 @@ export default function App() {
           ),
           oddsSportKey && apiConfig.oddsApiKey
             ? fetchOddsApi(oddsSportKey, `odds_${apiConfig.oddsProvider}_${oddsSportKey}`)
+            : Promise.resolve(null),
+          espnStatsUrl
+            ? fetch(espnStatsUrl).then((r) => (r.ok ? r.json() : null)).catch(() => null)
             : Promise.resolve(null)
         ]);
 
@@ -1786,6 +1798,25 @@ export default function App() {
             baseMatch.dataProvenance.oddsLabel = `${providerPrefix} • ${sourceName} (${bookmakersCount} casas)`;
           }
         }
+
+        // Córners y Tarjetas reales desde ESPN Public API (100% gratis, últimos 6 partidos reales)
+        if (espnRes.status === 'fulfilled' && espnRes.value?.ok && espnRes.value.home && espnRes.value.away) {
+          const eh = espnRes.value.home;
+          const ea = espnRes.value.away;
+          baseMatch.step4.homeCornersFor = eh.cornersFor;
+          baseMatch.step4.homeCornersAgainst = eh.cornersAgainst;
+          baseMatch.step4.awayCornersFor = ea.cornersFor;
+          baseMatch.step4.awayCornersAgainst = ea.cornersAgainst;
+
+          baseMatch.step5.homeCardsAvg = eh.cardsAvg;
+          baseMatch.step5.awayCardsAvg = ea.cardsAvg;
+          baseMatch.step5.refereeYellowsAvg = espnRes.value.matchCardsTempo || baseMatch.step5.refereeYellowsAvg;
+          baseMatch.step5.refereeRedsAvg = Number((((eh.redsAvg || 0) + (ea.redsAvg || 0)) / 2).toFixed(2));
+
+          baseMatch.dataProvenance.cornersDataReal = true;
+          baseMatch.dataProvenance.cardsDataReal = true;
+          baseMatch.dataProvenance.espnLabel = espnRes.value.source || 'ESPN Real';
+        }
       } else {
         // RAMA B: LEGADO API-FOOTBALL V3
         const [hRes, aRes, injRes, oddRes] = await Promise.allSettled([
@@ -1905,11 +1936,15 @@ export default function App() {
       setActiveMatch(baseMatch);
       setMatchDetailsNotice(
         baseMatch.dataProvenance.statsStatus === 'api_real'
-          ? `API Real: Paso 1 (splits, últimos 5, Elo y descanso) desde ${baseMatch.dataProvenance.statsLabel}${
+          ? `API Real: Paso 1 (${baseMatch.dataProvenance.statsLabel})${
+              baseMatch.dataProvenance.espnLabel
+                ? ` • Córners y Tarjetas reales (${baseMatch.dataProvenance.espnLabel})`
+                : ' • Córners/Tarjetas en base de liga'
+            }${
               baseMatch.dataProvenance.oddsStatus === 'api_real'
-                ? ` • Cuotas 1X2/O2.5 desde ${baseMatch.dataProvenance.oddsLabel}`
-                : ' • Cuotas estimadas (sin evento en Odds API)'
-            }. Pasos 2–6 usan base calibrada/manual (no incluidos en plan gratis).`
+                ? ` • Cuotas (${baseMatch.dataProvenance.oddsLabel})`
+                : ' • Cuotas estimadas'
+            }.`
           : 'Alerta: sin estadísticas reales de API. Recomendaciones bloqueadas en Modo Seguro.'
       );
     } catch (err) {
