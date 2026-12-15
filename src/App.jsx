@@ -1560,7 +1560,7 @@ export default function App() {
                 fixture.leagueName || ''
               )}&home=${encodeURIComponent(fixture.homeTeam.fullName || fixture.homeTeam.name || '')}&away=${encodeURIComponent(
                 fixture.awayTeam.fullName || fixture.awayTeam.name || ''
-              )}`
+              )}&date=${encodeURIComponent(fixture.date || '')}`
             : null;
 
         const [standRes, homeRecRes, awayRecRes, oddsRes, espnRes] = await Promise.allSettled([
@@ -1812,6 +1812,10 @@ export default function App() {
           baseMatch.step5.awayCardsAvg = ea.cardsAvg;
           baseMatch.step5.refereeYellowsAvg = espnRes.value.matchCardsTempo || baseMatch.step5.refereeYellowsAvg;
           baseMatch.step5.refereeRedsAvg = Number((((eh.redsAvg || 0) + (ea.redsAvg || 0)) / 2).toFixed(2));
+          if (espnRes.value.refereeName) {
+            baseMatch.step5.refereeName = espnRes.value.refereeName;
+            baseMatch.dataProvenance.refereeName = espnRes.value.refereeName;
+          }
 
           baseMatch.dataProvenance.cornersDataReal = true;
           baseMatch.dataProvenance.cardsDataReal = true;
@@ -1940,6 +1944,10 @@ export default function App() {
               baseMatch.dataProvenance.espnLabel
                 ? ` • Córners y Tarjetas reales (${baseMatch.dataProvenance.espnLabel})`
                 : ' • Córners/Tarjetas en base de liga'
+            }${
+              baseMatch.dataProvenance.refereeName
+                ? ` • Árbitro: ${baseMatch.dataProvenance.refereeName}`
+                : ''
             }${
               baseMatch.dataProvenance.oddsStatus === 'api_real'
                 ? ` • Cuotas (${baseMatch.dataProvenance.oddsLabel})`

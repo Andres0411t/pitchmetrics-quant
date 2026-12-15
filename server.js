@@ -138,6 +138,7 @@ const ESPN_LEAGUE_BY_NAME = [
 
 const espnTeamsCache = new Map();
 const espnTeamStatsCache = new Map();
+const espnRefCache = new Map();
 
 function normEspnTeam(name) {
   return String(name || "")
@@ -268,12 +269,56 @@ async function fetchEspnTeamCornersCards(slug, team) {
   return result;
 }
 
+async function fetchEspnUpcomingReferee(slug, homeTeam, awayTeam, dateIso) {
+  const dateCompact = String(dateIso || "").replace(/[^0-9]/g, "").slice(0, 8);
+  const cacheKey = `${slug}:${homeTeam.id}:${awayTeam.id}:${dateCompact}`;
+  const cached = espnRefCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) return cached.refereeName;
+
+  try {
+    const sbUrl = dateCompact
+      ? `https://site.api.espn.com/apis/site/v2/sports/soccer/${slug}/scoreboard?dates=${dateCompact}`
+      : `https://site.api.espn.com/apis/site/v2/sports/soccer/${slug}/scoreboard`;
+    const r = await fetch(sbUrl, { headers: { Accept: "application/json" } });
+    if (!r.ok) return null;
+    const sb = await r.json();
+    const events = sb?.events || [];
+    const targetEv = events.find((ev) => {
+      const comps = ev.competitions?.[0]?.competitors || [];
+      const ids = comps.map((c) => String(c.team?.id));
+      return ids.includes(String(homeTeam.id)) && ids.includes(String(awayTeam.id));
+    });
+    if (!targetEv?.id) {
+      espnRefCache.set(cacheKey, { refereeName: null, expiresAt: Date.now() + 30 * 60 * 1000 });
+      return null;
+    }
+
+    const sr = await fetch(
+      `https://site.api.espn.com/apis/site/v2/sports/soccer/${slug}/summary?event=${targetEv.id}`,
+      { headers: { Accept: "application/json" } }
+    );
+    if (!sr.ok) return null;
+    const summary = await sr.json();
+    const officials = summary?.gameInfo?.officials || [];
+    const mainRef =
+      officials.find((o) => /referee|principal|center/i.test(o.position?.name || o.position?.displayName || "")) ||
+      officials[0];
+    const refereeName = mainRef?.displayName || mainRef?.fullName || null;
+
+    espnRefCache.set(cacheKey, { refereeName, expiresAt: Date.now() + 30 * 60 * 1000 });
+    return refereeName;
+  } catch {
+    return null;
+  }
+}
+
 app.get("/api/espn-stats", async (req, res) => {
   try {
     const comp = String(req.query.comp || "").toUpperCase();
     const league = String(req.query.league || "");
     const homeQuery = String(req.query.home || "").trim();
     const awayQuery = String(req.query.away || "").trim();
+    const dateIso = String(req.query.date || "").trim();
 
     if (!homeQuery || !awayQuery) {
       return res.status(400).json({ ok: false, reason: "Faltan parámetros home y away." });
@@ -301,15 +346,17 @@ app.get("/api/espn-stats", async (req, res) => {
       });
     }
 
-    const [homeStats, awayStats] = await Promise.all([
+    const [homeStats, awayStats, refereeName] = await Promise.all([
       fetchEspnTeamCornersCards(slug, homeTeam),
-      fetchEspnTeamCornersCards(slug, awayTeam)
+      fetchEspnTeamCornersCards(slug, awayTeam),
+      fetchEspnUpcomingReferee(slug, homeTeam, awayTeam, dateIso)
     ]);
 
     if (!homeStats || !awayStats) {
       return res.json({
         ok: false,
         espnLeague: slug,
+        refereeName: refereeName || null,
         reason: "Sin boxscores recientes con córners/tarjetas en ESPN."
       });
     }
@@ -324,7 +371,8 @@ app.get("/api/espn-stats", async (req, res) => {
       espnLeague: slug,
       home: homeStats,
       away: awayStats,
-      matchCardsTempo
+      matchCardsTempo,
+      refereeName: refereeName || null
     });
   } catch (err) {
     res.status(502).json({ ok: false, reason: err.message });
