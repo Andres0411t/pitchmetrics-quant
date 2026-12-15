@@ -289,6 +289,22 @@ export function extractBestLineShopping(matchedEvent, preferredBookmaker, fuzzyT
         chosenOdds.bttsNo = Number(bn.price);
       }
     }
+
+    // Fallback inteligente: si la casa preferida no publicó algún mercado (ej. totals o btts),
+    // usar el promedio REAL del resto de casas devueltas por The Odds API en lugar de dejar cuota estimada.
+    if (!chosenOdds.homeWin && avg(buckets.homeWin) && avg(buckets.draw) && avg(buckets.awayWin)) {
+      chosenOdds.homeWin = avg(buckets.homeWin);
+      chosenOdds.draw = avg(buckets.draw);
+      chosenOdds.awayWin = avg(buckets.awayWin);
+    }
+    if (!chosenOdds.over25 && avg(buckets.over25) && avg(buckets.under25)) {
+      chosenOdds.over25 = avg(buckets.over25);
+      chosenOdds.under25 = avg(buckets.under25);
+    }
+    if (!chosenOdds.bttsYes && avg(buckets.bttsYes) && avg(buckets.bttsNo)) {
+      chosenOdds.bttsYes = avg(buckets.bttsYes);
+      chosenOdds.bttsNo = avg(buckets.bttsNo);
+    }
   }
 
   return {
